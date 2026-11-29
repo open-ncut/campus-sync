@@ -1,0 +1,538 @@
+use crate::config::{AppConfig, SourceConfig};
+use crate::driver::{FetchOptions, UnifiedPost, driver_for};
+use crate::media::{MediaBatchStats, MediaLocalizer};
+use crate::rate_limit::DriverRateLimiter;
+use crate::store::{IngestStats, SqliteStore};
+use anyhow::Result;
+use chrono::Utc;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, watch};
+use tracing::{info, warn};
+
+#[derive(Debug, Clone)]
+pub struct SyncRunOptions {
+    pub pages_override: Option<usize>,
+    pub incremental: bool,
+    pub with_comments_override: Option<bool>,
+    pub download_media: bool,
+    pub dry_run: bool,
+    pub concurrency: usize,
+}
+
+impl Default for SyncRunOptions {
+    fn default() -> Self {
+        Self {
+            pages_override: None,
+            incremental: false,
+            with_comments_override: None,
+            download_media: true,
+            dry_run: false,
+            concurrency: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceSyncReport {
+    pub source_key: String,
+    pub driver: String,
+    pub school_id: u64,
+    pub school_name: String,
+    pub dry_run: bool,
+    pub posts_fetched: usize,
+    pub posts_upserted: usize,
+    pub comments_upserted: usize,
+    pub media_downloaded: usize,
+    pub media_cached: usize,
+    pub media_failed: usize,
+    pub bytes_downloaded: u64,
+    pub warnings: Vec<String>,
+    pub elapsed_ms: u128,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct SyncEngine {
+    cfg: AppConfig,
+    store: SqliteStore,
+    media: MediaLocalizer,
+    limiter: DriverRateLimiter,
+    in_flight_blocking: Arc<AtomicUsize>,
+}
+
+struct BlockingCounterGuard(Arc<AtomicUsize>);
+
+impl BlockingCounterGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for BlockingCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl SyncEngine {
+    pub fn new(cfg: AppConfig) -> Result<Self> {
+        let store = SqliteStore::open(cfg.storage.clone())?;
+        let media = MediaLocalizer::new(cfg.storage.blob_dir.clone(), cfg.media.clone())?;
+        let limiter = DriverRateLimiter::new(Duration::from_millis(cfg.sync.rate_limit_ms));
+        Ok(Self {
+            cfg,
+            store,
+            media,
+            limiter,
+            in_flight_blocking: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    #[must_use]
+    pub fn store(&self) -> &SqliteStore {
+        &self.store
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &AppConfig {
+        &self.cfg
+    }
+
+    /// Localize logos for enabled sources (when media download is active) and register all
+    /// configured sources into `sync_sources` for `open-campus-server`.
+    pub async fn sync_source_registry(&self, download_media: bool, dry_run: bool) -> Result<()> {
+        if dry_run {
+            return Ok(());
+        }
+        let mut logo_cids = HashMap::new();
+        if download_media && self.cfg.media.download_images {
+            let logo_urls: Vec<String> = self
+                .cfg
+                .sources
+                .values()
+                .filter(|s| s.enabled)
+                .filter_map(|s| s.logo_url.clone())
+                .collect();
+            if !logo_urls.is_empty() {
+                let cached = self.store.lookup_media_cache(&logo_urls)?;
+                let (localized, _stats) = self.media.localize_batch(&logo_urls, &cached).await;
+                self.store.persist_localized_media(&localized)?;
+                for (key, src) in &self.cfg.sources {
+                    if let Some(url) = src.logo_url.as_deref()
+                        && let Some(item) = localized.get(url.trim())
+                    {
+                        logo_cids.insert(key.clone(), item.cid.clone());
+                    }
+                }
+            }
+        }
+        self.store.register_sources(&self.cfg, &logo_cids)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub async fn sync_source(
+        &self,
+        source_key: &str,
+        source_cfg: &SourceConfig,
+        opts: &SyncRunOptions,
+    ) -> SourceSyncReport {
+        let started = Instant::now();
+        let started_at = Utc::now().to_rfc3339();
+
+        let pages = opts
+            .pages_override
+            .unwrap_or_else(|| source_cfg.effective_pages(&self.cfg.sync));
+        let with_comments = opts
+            .with_comments_override
+            .unwrap_or_else(|| source_cfg.effective_with_comments(&self.cfg.sync));
+        let all_comment_pages = source_cfg.effective_all_comment_pages(&self.cfg.sync);
+        let since_id = if opts.incremental {
+            self.store
+                .get_last_post_id(source_key)
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<u64>().ok())
+        } else {
+            None
+        };
+
+        self.limiter.wait_turn(source_cfg.driver).await;
+
+        let fetch_opts = FetchOptions {
+            pages,
+            with_comments,
+            all_comment_pages,
+            delay: Duration::from_millis(self.cfg.sync.rate_limit_ms),
+            since_id,
+        };
+        let src_clone = source_cfg.clone();
+        let driver = driver_for(source_cfg.driver);
+        let blocking_counter = Arc::clone(&self.in_flight_blocking);
+        let fetch_res = tokio::task::spawn_blocking(move || {
+            let _guard = BlockingCounterGuard::enter(&blocking_counter);
+            driver.fetch_batch(&src_clone, &fetch_opts)
+        })
+        .await;
+
+        let batch = match fetch_res {
+            Ok(Ok(batch)) => batch,
+            Ok(Err(err)) => {
+                let msg = format!("{err:#}");
+                if !opts.dry_run {
+                    let _ = self
+                        .store
+                        .record_sync_error(source_key, source_cfg, &started_at, &msg);
+                }
+                return error_report(source_key, source_cfg, opts.dry_run, started, msg);
+            }
+            Err(join_err) => {
+                let msg = format!("driver task panicked: {join_err}");
+                if !opts.dry_run {
+                    let _ = self
+                        .store
+                        .record_sync_error(source_key, source_cfg, &started_at, &msg);
+                }
+                return error_report(source_key, source_cfg, opts.dry_run, started, msg);
+            }
+        };
+
+        let posts_fetched = batch.posts.len();
+        let urls = collect_media_urls(
+            &batch.posts,
+            self.cfg.media.download_images,
+            self.cfg.media.download_avatars,
+        );
+
+        let (media_map, media_stats) = if !opts.dry_run && !urls.is_empty() {
+            let cached = self.store.lookup_media_cache(&urls).unwrap_or_default();
+            if opts.download_media {
+                let (localized, stats) = self.media.localize_batch(&urls, &cached).await;
+                if let Err(err) = self.store.persist_localized_media(&localized) {
+                    warn!("Failed to persist media metadata for {source_key}: {err:#}");
+                }
+                (localized, stats)
+            } else {
+                // Preserve already-localized blob CIDs from media_cache even when --no-media is passed.
+                let stats = MediaBatchStats {
+                    cache_hits: cached.len(),
+                    ..MediaBatchStats::default()
+                };
+                (cached, stats)
+            }
+        } else {
+            (HashMap::new(), MediaBatchStats::default())
+        };
+
+        if opts.dry_run {
+            let comments_count: usize = batch.posts.iter().map(|p| p.comments.len()).sum();
+            return SourceSyncReport {
+                source_key: source_key.to_owned(),
+                driver: source_cfg.driver.as_str().to_owned(),
+                school_id: source_cfg.school_id,
+                school_name: source_cfg.school_name.clone(),
+                dry_run: true,
+                posts_fetched,
+                posts_upserted: posts_fetched,
+                comments_upserted: comments_count,
+                media_downloaded: urls.len(),
+                media_cached: 0,
+                media_failed: 0,
+                bytes_downloaded: 0,
+                warnings: batch.warnings,
+                elapsed_ms: started.elapsed().as_millis(),
+                error: None,
+            };
+        }
+
+        let ingest = match self
+            .store
+            .ingest_posts(source_key, source_cfg, &batch.posts, &media_map)
+        {
+            Ok(stats) => stats,
+            Err(err) => {
+                let msg = format!("ingest failed: {err:#}");
+                let _ = self
+                    .store
+                    .record_sync_error(source_key, source_cfg, &started_at, &msg);
+                return error_report(source_key, source_cfg, false, started, msg);
+            }
+        };
+
+        let prev_last = self.store.get_last_post_id(source_key).ok().flatten();
+        let newest_id = compute_next_last_post_id(&batch.posts, prev_last.as_deref());
+        if let Err(err) = self.store.record_sync_success(
+            source_key,
+            source_cfg,
+            newest_id.as_deref(),
+            &started_at,
+            posts_fetched,
+            &ingest,
+            media_stats.downloaded,
+            media_stats.cache_hits,
+            media_stats.bytes_downloaded,
+        ) {
+            warn!("Failed to record sync_state for {source_key}: {err:#}");
+        }
+
+        SourceSyncReport {
+            source_key: source_key.to_owned(),
+            driver: source_cfg.driver.as_str().to_owned(),
+            school_id: source_cfg.school_id,
+            school_name: source_cfg.school_name.clone(),
+            dry_run: false,
+            posts_fetched,
+            posts_upserted: ingest.posts_upserted,
+            comments_upserted: ingest.comments_upserted,
+            media_downloaded: media_stats.downloaded,
+            media_cached: media_stats.cache_hits,
+            media_failed: media_stats.failed,
+            bytes_downloaded: media_stats.bytes_downloaded,
+            warnings: batch.warnings,
+            elapsed_ms: started.elapsed().as_millis(),
+            error: None,
+        }
+    }
+
+    pub async fn sync_many(
+        &self,
+        targets: Vec<(String, SourceConfig)>,
+        opts: &SyncRunOptions,
+    ) -> Result<Vec<SourceSyncReport>> {
+        self.sync_source_registry(opts.download_media, opts.dry_run)
+            .await?;
+
+        let sem = Arc::new(Semaphore::new(opts.concurrency.max(1)));
+        let mut handles = Vec::with_capacity(targets.len());
+        for (key, src) in targets {
+            let permit = Arc::clone(&sem);
+            let engine = self.clone();
+            let run_opts = opts.clone();
+            handles.push(tokio::spawn(async move {
+                let _guard = permit.acquire_owned().await.ok();
+                engine.sync_source(&key, &src, &run_opts).await
+            }));
+        }
+
+        let mut reports = Vec::with_capacity(handles.len());
+        for handle in handles {
+            if let Ok(report) = handle.await {
+                reports.push(report);
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Run rclone-like continuous daemon loop with per-source intervals and graceful Ctrl+C shutdown.
+    pub async fn run_daemon(&self, opts: SyncRunOptions) -> Result<()> {
+        self.sync_source_registry(opts.download_media, false)
+            .await?;
+
+        let enabled: Vec<(String, SourceConfig)> = self
+            .cfg
+            .sources
+            .iter()
+            .filter(|(_, s)| s.enabled)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        if enabled.is_empty() {
+            warn!("No enabled sources in config; daemon has nothing to sync.");
+            return Ok(());
+        }
+
+        info!(
+            "campus-sync daemon started with {} enabled source(s) -> DB {}",
+            enabled.len(),
+            self.cfg.storage.db_path.display()
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut handles = Vec::with_capacity(enabled.len());
+
+        for (key, src) in enabled {
+            let engine = self.clone();
+            let mut rx = shutdown_rx.clone();
+            let base_opts = opts.clone();
+            let interval_secs = src.effective_interval_secs(&self.cfg.sync);
+
+            handles.push(tokio::spawn(async move {
+                let mut first = true;
+                loop {
+                    if *rx.borrow() {
+                        break;
+                    }
+                    let mut cycle_opts = base_opts.clone();
+                    if !first && cycle_opts.pages_override.is_none() {
+                        cycle_opts.pages_override = Some(1);
+                    }
+                    first = false;
+
+                    let maybe_report = tokio::select! {
+                        report = engine.sync_source(&key, &src, &cycle_opts) => Some(report),
+                        _ = rx.changed() => None,
+                    };
+                    let Some(report) = maybe_report else {
+                        info!("[{key}] cancelled in-flight sync on shutdown");
+                        break;
+                    };
+
+                    if let Some(err) = &report.error {
+                        warn!(
+                            "[{}] sync error ({}ms): {}",
+                            report.source_key, report.elapsed_ms, err
+                        );
+                    } else {
+                        info!(
+                            "[{}] synced: posts={}/{}, comments={}, media=+{} (cached={}, bytes={}), {}ms",
+                            report.source_key,
+                            report.posts_upserted,
+                            report.posts_fetched,
+                            report.comments_upserted,
+                            report.media_downloaded,
+                            report.media_cached,
+                            report.bytes_downloaded,
+                            report.elapsed_ms,
+                        );
+                    }
+
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                info!("[{key}] shutting down worker");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        wait_for_shutdown_signal().await?;
+        info!("Received shutdown signal; stopping campus-sync daemon...");
+        let _ = shutdown_tx.send(true);
+
+        let drain = async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        };
+        let drained = tokio::time::timeout(Duration::from_secs(3), drain)
+            .await
+            .is_ok();
+        let _ = self.store.flush_checkpoint();
+
+        if !drained || self.in_flight_blocking.load(Ordering::Acquire) > 0 {
+            info!(
+                "campus-sync daemon flushed SQLite WAL; exiting immediately while blocking HTTP fetch detaches."
+            );
+            std::process::exit(0);
+        }
+
+        info!("campus-sync daemon stopped cleanly.");
+        Ok(())
+    }
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res?;
+            }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
+fn error_report(
+    source_key: &str,
+    source_cfg: &SourceConfig,
+    dry_run: bool,
+    started: Instant,
+    error: String,
+) -> SourceSyncReport {
+    SourceSyncReport {
+        source_key: source_key.to_owned(),
+        driver: source_cfg.driver.as_str().to_owned(),
+        school_id: source_cfg.school_id,
+        school_name: source_cfg.school_name.clone(),
+        dry_run,
+        posts_fetched: 0,
+        posts_upserted: 0,
+        comments_upserted: 0,
+        media_downloaded: 0,
+        media_cached: 0,
+        media_failed: 0,
+        bytes_downloaded: 0,
+        warnings: vec![],
+        elapsed_ms: started.elapsed().as_millis(),
+        error: Some(error),
+    }
+}
+
+fn collect_media_urls(
+    posts: &[UnifiedPost],
+    include_images: bool,
+    include_avatars: bool,
+) -> Vec<String> {
+    let mut urls = Vec::new();
+    for post in posts {
+        if include_images {
+            urls.extend(post.images.iter().take(4).cloned());
+        }
+        if include_avatars
+            && let Some(av) = &post.author_avatar
+            && !av.trim().is_empty()
+        {
+            urls.push(av.clone());
+        }
+        for c in &post.comments {
+            if include_images {
+                urls.extend(c.images.iter().take(4).cloned());
+            }
+            if include_avatars
+                && let Some(av) = &c.author_avatar
+                && !av.trim().is_empty()
+            {
+                urls.push(av.clone());
+            }
+        }
+    }
+    urls
+}
+
+fn compute_next_last_post_id(posts: &[UnifiedPost], prev: Option<&str>) -> Option<String> {
+    let prev_num = prev.and_then(|s| s.parse::<u64>().ok());
+    let max_non_pinned = posts
+        .iter()
+        .filter(|p| !p.is_pinned)
+        .filter_map(|p| p.id.parse::<u64>().ok())
+        .max();
+    let best = match (prev_num, max_non_pinned) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    best.map(|n| n.to_string())
+        .or_else(|| prev.map(ToOwned::to_owned))
+}
+
+#[allow(dead_code)]
+fn _assert_ingest_stats_used(_: &IngestStats) {}

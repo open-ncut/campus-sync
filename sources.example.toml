@@ -1,0 +1,258 @@
+[storage]
+db_path = "../open-campus/server/data/open-campus.db"
+blob_dir = "../open-campus/server/data/blobs"
+public_url = "http://localhost:3000"
+domain = "campus.local"
+
+[media]
+download_images = true
+download_avatars = true
+max_image_bytes = 10485760
+concurrency = 4
+timeout_secs = 12
+
+[sync]
+default_interval_secs = 300
+default_pages = 2
+default_with_comments = true
+default_all_comment_pages = true
+rate_limit_ms = 400
+
+[sources.bfsu-xym]
+driver = "xym"
+school_id = 5
+school_name = "北京外国语大学"
+display_name = "校园喵 · 北京外国语大学"
+description = "来自校园喵「北京外国语大学」（北外 / BFSU）的实时同步内容"
+feed_rkey = "xym-5"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/32e1b97b-0b72-4633-8569-0f82f705c658.jpg"
+
+[sources.bjfu-xym]
+driver = "xym"
+school_id = 6
+school_name = "北京林业大学"
+display_name = "校园喵 · 北京林业大学"
+description = "来自校园喵「北京林业大学」（北林 / BJFU）的实时同步内容"
+feed_rkey = "xym-6"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/4f6a4078-9565-4373-88a1-262713524e6e.png"
+
+[sources.bjtu-xym]
+driver = "xym"
+school_id = 10
+school_name = "北京交通大学"
+display_name = "校园喵 · 北京交通大学"
+description = "来自校园喵「北京交通大学」（北交大 / BJTU）的实时同步内容"
+feed_rkey = "xym-10"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/10adfaef-c574-47f6-9e62-915bb8caff82.jpg"
+
+[sources.bjut-xym]
+driver = "xym"
+school_id = 1
+school_name = "北京工业大学"
+display_name = "校园喵 · 北京工业大学"
+description = "来自校园喵「北京工业大学」（北工大 / BJUT）的实时同步内容"
+feed_rkey = "xym-1"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/2024/3/czxmd557706g6sa7uy9zv.png"
+
+[sources.blcu-xym]
+driver = "xym"
+school_id = 2
+school_name = "北京语言大学"
+display_name = "校园喵 · 北京语言大学"
+description = "来自校园喵「北京语言大学」（北语 / BLCU）的实时同步内容"
+feed_rkey = "xym-2"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/477abbbe-236e-4ff5-838e-97d11bbe204b.png"
+
+[sources.bnu-xym]
+driver = "xym"
+school_id = 14
+school_name = "北京师范大学"
+display_name = "校园喵 · 北京师范大学"
+description = "来自校园喵「北京师范大学」（北师大 / BNU）的实时同步内容"
+feed_rkey = "xym-14"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/7a73564b-d4bd-45fd-b457-28d83ca429e1.jpg"
+
+[sources.buaa-xym]
+driver = "xym"
+school_id = 11
+school_name = "北京航空航天大学"
+display_name = "校园喵 · 北京航空航天大学"
+description = "来自校园喵「北京航空航天大学」（北航 / BUAA）的实时同步内容"
+feed_rkey = "xym-11"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/3b3f7a31-6860-4e8e-8b81-3a3fb1d6c85c.jpg"
+
+[sources.bupt-xym]
+driver = "xym"
+school_id = 15
+school_name = "北京邮电大学"
+display_name = "校园喵 · 北京邮电大学"
+description = "来自校园喵「北京邮电大学」（北邮 / BUPT）的实时同步内容"
+feed_rkey = "xym-15"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/53c3b476-332b-4816-a6f8-95355ea843c4.jpg"
+
+[sources.cnu-xym]
+driver = "xym"
+school_id = 13
+school_name = "首都师范大学"
+display_name = "校园喵 · 首都师范大学"
+description = "来自校园喵「首都师范大学」（首师大 / CNU）的实时同步内容"
+feed_rkey = "xym-13"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/0647460c-a2d1-4d03-b6dd-025c8ada48ae.jpg"
+
+[sources.cugb-xym]
+driver = "xym"
+school_id = 4
+school_name = "中国地质大学（北京）"
+display_name = "校园喵 · 中国地质大学（北京）"
+description = "来自校园喵「中国地质大学（北京）」（地大 / CUGB）的实时同步内容"
+feed_rkey = "xym-4"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/9b4b9db1-0981-447f-aa6a-8c1f0dde8f2b.jpg"
+
+[sources.cumtb-xym]
+driver = "xym"
+school_id = 16
+school_name = "中国矿业大学（北京）"
+display_name = "校园喵 · 中国矿业大学（北京）"
+description = "来自校园喵「中国矿业大学（北京）」（矿大 / CUMTB）的实时同步内容"
+feed_rkey = "xym-16"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/1035bb1c-e9ab-4e97-8141-7b260b361537.jpg"
+
+[sources.hebut-xym]
+driver = "xym"
+school_id = 7
+school_name = "河北工业大学"
+display_name = "校园喵 · 河北工业大学"
+description = "来自校园喵「河北工业大学」（河工大 / HEBUT）的实时同步内容"
+feed_rkey = "xym-7"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/13290029-821d-43ca-9901-d7e097f914e5.jpg"
+
+[sources.ncut-dlxy]
+driver = "dlxy"
+school_id = 12
+school_name = "北方工业大学"
+display_name = "校圈墙 (北方工业大学)"
+description = "来自哆啦校园「校圈」北方工业大学的实时同步内容"
+feed_rkey = "campus-wall"
+enabled = true
+pinned = true
+interval_secs = 300
+pages = 2
+with_comments = true
+all_comment_pages = true
+
+[sources.ncut-xym]
+driver = "xym"
+school_id = 3
+school_name = "北方工业大学"
+display_name = "校园喵 (北方工业大学)"
+description = "来自校园喵「北方工业大学」（北方工大 / NCUT）的实时同步内容"
+feed_rkey = "xym"
+enabled = true
+pinned = true
+interval_secs = 300
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/dece4294-9712-4b36-a174-864fbf334c3c.jpg"
+
+[sources.ruc-xym]
+driver = "xym"
+school_id = 9
+school_name = "中国人民大学"
+display_name = "校园喵 · 中国人民大学"
+description = "来自校园喵「中国人民大学」（人大 / RUC）的实时同步内容"
+feed_rkey = "xym-9"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/9bc6a306-b8d7-4d5f-90a8-8358cbfae71a.jpg"
+
+[sources.ustb-xym]
+driver = "xym"
+school_id = 12
+school_name = "北京科技大学"
+display_name = "校园喵 · 北京科技大学"
+description = "来自校园喵「北京科技大学」（北科大 / USTB）的实时同步内容"
+feed_rkey = "xym-12"
+enabled = false
+pinned = false
+interval_secs = 600
+pages = 2
+with_comments = true
+all_comment_pages = true
+logo_url = "https://img.xiaoyuancat.com/image/d75b551d-f63e-40e3-a6d4-373f606cb0eb.jpg"
