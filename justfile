@@ -48,6 +48,16 @@ status:
 verify:
     {{bin}} verify
 
+# 回填历史外链图片/头像为本地 Blob（可加 --dry-run）
+[group('常用')]
+backfill *args:
+    {{bin}} backfill-media {{args}}
+
+# 审计媒体引用（存在外链或缺失 Blob 时退出码非 0）
+[group('常用')]
+audit *args:
+    {{bin}} audit {{args}}
+
 # 导出帖子与评论为 JSONL 归档
 [group('常用')]
 export output="backup.jsonl" *args:

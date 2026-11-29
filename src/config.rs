@@ -146,7 +146,7 @@ impl DriverKind {
     #[must_use]
     pub const fn label_zh(self) -> &'static str {
         match self {
-            Self::Dlxy => "校圈",
+            Self::Dlxy => "哆啦校圈",
             Self::Xym => "校园喵",
         }
     }
@@ -230,26 +230,10 @@ impl StorageConfig {
     }
 
     #[must_use]
-    pub fn blob_url(&self, cid: &str) -> String {
-        format!("{}/blobs/{cid}", self.public_url.trim_end_matches('/'))
-    }
-
-    #[must_use]
     pub fn derive_kek(&self) -> [u8; 32] {
         hmac_sha256(
             self.effective_key_secret().as_bytes(),
             b"open-campus:plc-kek:v1",
-        )
-    }
-
-    #[must_use]
-    pub fn proxy_image_url(&self, raw_url: &str) -> String {
-        let mac = hmac_sha256(self.effective_jwt_secret().as_bytes(), raw_url.as_bytes());
-        let sig = hex::encode(&mac[..16]);
-        format!(
-            "{}/proxy/image?url={}&sig={sig}",
-            self.public_url.trim_end_matches('/'),
-            urlencoding::encode(raw_url),
         )
     }
 }
@@ -406,8 +390,8 @@ impl Default for AppConfig {
                 driver: DriverKind::Dlxy,
                 school_id: dlxy_reader::DEFAULT_SCHOOL_ID,
                 school_name: "北方工业大学".to_owned(),
-                display_name: "校圈墙 (北方工业大学)".to_owned(),
-                description: "来自哆啦校园「校圈」北方工业大学的实时同步内容".to_owned(),
+                display_name: "哆啦校圈 (北方工业大学)".to_owned(),
+                description: "来自哆啦校圈「北方工业大学」的实时同步内容".to_owned(),
                 feed_rkey: "campus-wall".to_owned(),
                 enabled: true,
                 pinned: true,

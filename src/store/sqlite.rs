@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, SourceConfig, StorageConfig};
-use crate::driver::UnifiedPost;
+use crate::driver::{UnifiedComment, UnifiedPost};
 use crate::media::LocalizedMedia;
 use crate::store::archive::{ExportedComment, ExportedPost};
 use crate::store::cid::cid_from_bytes;
@@ -9,7 +9,7 @@ use chrono::{Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -87,6 +87,17 @@ CREATE TABLE IF NOT EXISTS claim_challenges (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_claim_challenges_target ON claim_challenges(platform, external_uid, status);
+
+CREATE TABLE IF NOT EXISTS claim_verifications (
+    challenge_id TEXT PRIMARY KEY,
+    platform TEXT NOT NULL,
+    external_uid TEXT NOT NULL,
+    post_id TEXT NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0,
+    evidence_json TEXT,
+    verified_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_claim_verifications_target ON claim_verifications(platform, external_uid);
 
 CREATE TABLE IF NOT EXISTS plc_operations (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -314,6 +325,8 @@ CREATE INDEX IF NOT EXISTS idx_sync_runs_source ON sync_runs(source_key, id DESC
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredImage {
+    /// Legacy source URL. Never serialized for new rows and never used for rendering.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     url: String,
     #[serde(default)]
     alt: String,
@@ -382,6 +395,34 @@ pub struct PruneReport {
     pub candidate_roots: usize,
     pub deleted_posts: usize,
     pub dry_run: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct BackfillReport {
+    pub dry_run: bool,
+    pub urls_found: usize,
+    pub urls_cached: usize,
+    pub urls_downloaded: usize,
+    pub urls_failed: usize,
+    pub posts_scanned: usize,
+    pub posts_updated: usize,
+    pub images_kept: usize,
+    pub images_dropped: usize,
+    pub users_scanned: usize,
+    pub users_updated: usize,
+    pub avatars_dropped: usize,
+    pub banners_dropped: usize,
+    pub external_identities_updated: usize,
+    pub external_avatars_dropped: usize,
+    pub failures: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct MediaAuditReport {
+    pub total_refs: usize,
+    pub local_refs: usize,
+    pub external_refs: Vec<String>,
+    pub missing_blob_refs: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -630,7 +671,7 @@ impl SqliteStore {
                 }
                 let created_at = post.created_at.to_rfc3339();
                 let resolved_avatar =
-                    resolve_avatar_url(post.author_avatar.as_deref(), media_map, &storage);
+                    resolve_avatar_url(post.author_avatar.as_deref(), media_map);
 
                 let (author_did, author_is_claimed) = match resolve_external_actor(
                     &tx,
@@ -705,6 +746,7 @@ impl SqliteStore {
                 let mut comment_refs: HashMap<String, (String, String)> = HashMap::new();
                 for comment in &post.comments {
                     if is_challenge_comment(&comment.content) {
+                        record_challenge_verification(&tx, platform, comment)?;
                         continue;
                     }
                     let c_ext_id = format!("{platform}:comment:{}", comment.id);
@@ -713,7 +755,7 @@ impl SqliteStore {
                     }
                     let c_created_at = comment.created_at.to_rfc3339();
                     let c_avatar =
-                        resolve_avatar_url(comment.author_avatar.as_deref(), media_map, &storage);
+                        resolve_avatar_url(comment.author_avatar.as_deref(), media_map);
                     let (c_author_did, c_author_is_claimed) = match resolve_external_actor(
                         &tx,
                         &storage,
@@ -1089,6 +1131,320 @@ impl SqliteStore {
         })
     }
 
+    /// Collect every legacy external media URL that still needs localization.
+    /// Already-local CID references are ignored.
+    pub fn legacy_media_urls(&self) -> Result<Vec<String>> {
+        self.with_conn(|conn| {
+            let mut urls = BTreeSet::new();
+
+            let mut post_stmt = conn.prepare(
+                "SELECT uri, images_json FROM posts WHERE images_json NOT IN ('[]', '')",
+            )?;
+            let posts = post_stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(std::result::Result::ok);
+            for (uri, images_json) in posts {
+                let images: Vec<StoredImage> = serde_json::from_str(&images_json).unwrap_or_default();
+                for image in images {
+                    if image
+                        .cid
+                        .as_deref()
+                        .is_some_and(|cid| blob_exists(conn, cid))
+                    {
+                        continue;
+                    }
+                    if let Some(url) = external_media_url(&image.url, &self.storage) {
+                        urls.insert(url);
+                    } else if image.cid.is_none() {
+                        tracing::warn!("Post {uri} has a media entry with no external URL and no local CID");
+                    }
+                }
+            }
+
+            let mut user_stmt =
+                conn.prepare("SELECT did, avatar_url, banner_url FROM users")?;
+            let users = user_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .filter_map(std::result::Result::ok);
+            for (did, avatar, banner) in users {
+                for (kind, raw) in [("avatar", avatar), ("banner", banner)] {
+                    let Some(raw) = raw else { continue };
+                    if local_blob_cid(&raw, &self.storage)
+                        .is_some_and(|cid| blob_exists(conn, &cid))
+                    {
+                        continue;
+                    }
+                    if let Some(url) = external_media_url(&raw, &self.storage) {
+                        urls.insert(url);
+                    } else {
+                        tracing::warn!("User {did} has a non-local {kind} reference that cannot be backfilled");
+                    }
+                }
+            }
+
+            let mut ext_stmt = conn.prepare(
+                "SELECT platform, external_uid, last_ext_avatar FROM external_identities",
+            )?;
+            let ext_rows = ext_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .filter_map(std::result::Result::ok);
+            for (platform, uid, avatar) in ext_rows {
+                let Some(raw) = avatar else { continue };
+                if local_blob_cid(&raw, &self.storage).is_some_and(|cid| blob_exists(conn, &cid)) {
+                    continue;
+                }
+                if let Some(url) = external_media_url(&raw, &self.storage) {
+                    urls.insert(url);
+                } else {
+                    tracing::warn!(
+                        "External identity {platform}:{uid} has a non-local avatar that cannot be backfilled"
+                    );
+                }
+            }
+
+            Ok(urls.into_iter().collect())
+        })
+    }
+
+    /// Rewrite all stored media references to local blob URLs/CIDs. Anything that
+    /// cannot be resolved from `media_map` or an existing local blob is dropped.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_media_backfill(
+        &self,
+        media_map: &HashMap<String, LocalizedMedia>,
+    ) -> Result<BackfillReport> {
+        let storage = self.storage.clone();
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut report = BackfillReport::default();
+
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT uri, images_json FROM posts WHERE images_json NOT IN ('[]', '')",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .filter_map(std::result::Result::ok)
+                    .collect::<Vec<_>>();
+                drop(stmt);
+
+                for (uri, images_json) in rows {
+                    report.posts_scanned += 1;
+                    let images: Vec<StoredImage> =
+                        serde_json::from_str(&images_json).unwrap_or_default();
+                    let mut kept = Vec::with_capacity(images.len());
+                    for image in images {
+                        let localized = resolve_post_image(&tx, &image, media_map, &storage);
+                        match localized {
+                            Some(image) => kept.push(image),
+                            None => report.images_dropped += 1,
+                        }
+                    }
+                    report.images_kept += kept.len();
+                    let next_json =
+                        serde_json::to_string(&kept).unwrap_or_else(|_| "[]".to_owned());
+                    if next_json != images_json {
+                        tx.execute(
+                            "UPDATE posts SET images_json = ?1 WHERE uri = ?2",
+                            params![next_json, uri],
+                        )?;
+                        report.posts_updated += 1;
+                    }
+                }
+            }
+
+            {
+                let mut stmt = tx.prepare("SELECT did, avatar_url, banner_url FROM users")?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })?
+                    .filter_map(std::result::Result::ok)
+                    .collect::<Vec<_>>();
+                drop(stmt);
+
+                for (did, avatar, banner) in rows {
+                    report.users_scanned += 1;
+                    let next_avatar =
+                        resolve_profile_media(&tx, avatar.as_deref(), media_map, &storage);
+                    let next_banner =
+                        resolve_profile_media(&tx, banner.as_deref(), media_map, &storage);
+                    if avatar.is_some() && next_avatar.is_none() {
+                        report.avatars_dropped += 1;
+                    }
+                    if banner.is_some() && next_banner.is_none() {
+                        report.banners_dropped += 1;
+                    }
+                    if avatar != next_avatar || banner != next_banner {
+                        tx.execute(
+                            "UPDATE users SET avatar_url = ?1, banner_url = ?2 WHERE did = ?3",
+                            params![next_avatar, next_banner, did],
+                        )?;
+                        report.users_updated += 1;
+                    }
+                }
+            }
+
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT platform, external_uid, last_ext_avatar FROM external_identities",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })?
+                    .filter_map(std::result::Result::ok)
+                    .collect::<Vec<_>>();
+                drop(stmt);
+
+                for (platform, uid, avatar) in rows {
+                    let next = resolve_profile_media(&tx, avatar.as_deref(), media_map, &storage);
+                    if avatar.is_some() && next.is_none() {
+                        report.external_avatars_dropped += 1;
+                    }
+                    if avatar != next {
+                        tx.execute(
+                            "UPDATE external_identities SET last_ext_avatar = ?1
+                             WHERE platform = ?2 AND external_uid = ?3",
+                            params![next, platform, uid],
+                        )?;
+                        report.external_identities_updated += 1;
+                    }
+                }
+            }
+
+            tx.commit()?;
+            Ok(report)
+        })
+    }
+
+    /// Fail-closed audit: any external media URL or missing blob reference is a violation.
+    pub fn audit_media(&self) -> Result<MediaAuditReport> {
+        let storage = self.storage.clone();
+        self.with_conn(|conn| {
+            let mut report = MediaAuditReport::default();
+            let record = |report: &mut MediaAuditReport, label: String, raw: Option<&str>| {
+                let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return;
+                };
+                report.total_refs += 1;
+                if let Some(cid) = local_blob_cid(raw, &storage) {
+                    if blob_exists(conn, &cid) {
+                        report.local_refs += 1;
+                    } else {
+                        report.missing_blob_refs.push(format!("{label}: {cid}"));
+                    }
+                } else if external_media_url(raw, &storage).is_some() {
+                    report.external_refs.push(format!("{label}: {raw}"));
+                } else {
+                    report.missing_blob_refs.push(format!("{label}: {raw}"));
+                }
+            };
+
+            let mut stmt = conn.prepare(
+                "SELECT uri, images_json FROM posts WHERE images_json NOT IN ('[]', '')",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(std::result::Result::ok)
+                .collect::<Vec<_>>();
+            drop(stmt);
+            for (uri, images_json) in rows {
+                let images: Vec<StoredImage> =
+                    serde_json::from_str(&images_json).unwrap_or_default();
+                for (index, image) in images.iter().enumerate() {
+                    if let Some(cid) = image.cid.as_deref() {
+                        record(&mut report, format!("post {uri} image {index}"), Some(cid));
+                    } else {
+                        record(
+                            &mut report,
+                            format!("post {uri} image {index}"),
+                            Some(&image.url),
+                        );
+                    }
+                }
+            }
+
+            let mut stmt = conn.prepare("SELECT did, avatar_url, banner_url FROM users")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .filter_map(std::result::Result::ok)
+                .collect::<Vec<_>>();
+            drop(stmt);
+            for (did, avatar, banner) in rows {
+                record(&mut report, format!("user {did} avatar"), avatar.as_deref());
+                record(&mut report, format!("user {did} banner"), banner.as_deref());
+            }
+
+            let mut stmt = conn.prepare(
+                "SELECT platform, external_uid, last_ext_avatar FROM external_identities",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .filter_map(std::result::Result::ok)
+                .collect::<Vec<_>>();
+            drop(stmt);
+            for (platform, uid, avatar) in rows {
+                record(
+                    &mut report,
+                    format!("external identity {platform}:{uid} avatar"),
+                    avatar.as_deref(),
+                );
+            }
+
+            let mut stmt = conn.prepare("SELECT source_key, avatar_cid FROM sync_sources")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?
+                .filter_map(std::result::Result::ok)
+                .collect::<Vec<_>>();
+            drop(stmt);
+            for (key, avatar_cid) in rows {
+                let normalized = avatar_cid.as_deref().map(|cid| format!("cid:{cid}"));
+                record(
+                    &mut report,
+                    format!("sync source {key} avatar"),
+                    normalized.as_deref(),
+                );
+            }
+
+            Ok(report)
+        })
+    }
+
     pub fn collect_export_posts(&self, source_key: Option<&str>) -> Result<Vec<ExportedPost>> {
         self.with_conn(|conn| {
             let mut root_stmt = conn.prepare(
@@ -1239,25 +1595,15 @@ fn build_stored_images(
 ) -> Vec<StoredImage> {
     urls.iter()
         .take(MAX_EMBED_IMAGES)
-        .map(|url| {
-            let trimmed = url.trim();
-            if let Some(local) = media_map.get(trimmed) {
-                StoredImage {
-                    url: trimmed.to_owned(),
-                    alt: String::new(),
-                    cid: Some(local.cid.clone()),
-                    width: local.width,
-                    height: local.height,
-                }
-            } else {
-                StoredImage {
-                    url: trimmed.to_owned(),
-                    alt: String::new(),
-                    cid: None,
-                    width: None,
-                    height: None,
-                }
-            }
+        .filter_map(|url| {
+            let local = media_map.get(url.trim())?;
+            Some(StoredImage {
+                url: String::new(),
+                alt: String::new(),
+                cid: Some(local.cid.clone()),
+                width: local.width,
+                height: local.height,
+            })
         })
         .collect()
 }
@@ -1265,14 +1611,126 @@ fn build_stored_images(
 fn resolve_avatar_url(
     raw: Option<&str>,
     media_map: &HashMap<String, LocalizedMedia>,
-    storage: &StorageConfig,
 ) -> Option<String> {
     let url = raw.map(str::trim).filter(|s| !s.is_empty())?;
-    if let Some(local) = media_map.get(url) {
-        Some(storage.blob_url(&local.cid))
-    } else {
-        Some(storage.proxy_image_url(url))
+    let local = media_map.get(url)?;
+    Some(format!("cid:{}", local.cid))
+}
+
+fn blob_exists(conn: &Connection, cid: &str) -> bool {
+    conn.query_row("SELECT 1 FROM blobs WHERE cid = ?1", params![cid], |r| {
+        r.get::<_, i64>(0)
+    })
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn proxy_url_param(raw: &str) -> Option<String> {
+    let (_, query) = raw.split_once('?')?;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "url" {
+            return urlencoding::decode(value)
+                .ok()
+                .map(std::borrow::Cow::into_owned)
+                .filter(|s| !s.trim().is_empty());
+        }
     }
+    None
+}
+
+fn external_media_url(raw: &str, storage: &StorageConfig) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if local_blob_cid(raw, storage).is_some() {
+        return None;
+    }
+    if let Some(inner) = proxy_url_param(raw) {
+        return Some(inner);
+    }
+    if let Some(rest) = raw.strip_prefix("//") {
+        return Some(format!("https://{rest}"));
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        return Some(raw.to_owned());
+    }
+    None
+}
+
+fn local_blob_cid(raw: &str, storage: &StorageConfig) -> Option<String> {
+    let raw = raw.trim();
+    let raw = raw.split(['?', '#']).next().unwrap_or(raw);
+    if raw.len() == 59 && raw.starts_with("bafkrei") {
+        return Some(raw.to_owned());
+    }
+    if let Some(cid) = raw.strip_prefix("cid:") {
+        return (!cid.is_empty()).then(|| cid.to_owned());
+    }
+    if let Some(cid) = raw.strip_prefix("/blobs/") {
+        return (!cid.is_empty()).then(|| cid.to_owned());
+    }
+    let prefix = format!("{}/blobs/", storage.public_url.trim_end_matches('/'));
+    raw.strip_prefix(&prefix)
+        .filter(|cid| !cid.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn resolve_post_image(
+    conn: &Connection,
+    image: &StoredImage,
+    media_map: &HashMap<String, LocalizedMedia>,
+    storage: &StorageConfig,
+) -> Option<StoredImage> {
+    if let Some(cid) = image.cid.as_deref()
+        && blob_exists(conn, cid)
+    {
+        return Some(StoredImage {
+            url: String::new(),
+            alt: image.alt.clone(),
+            cid: Some(cid.to_owned()),
+            width: image.width,
+            height: image.height,
+        });
+    }
+
+    let cid = local_blob_cid(&image.url, storage)
+        .filter(|cid| blob_exists(conn, cid))
+        .or_else(|| {
+            let url = external_media_url(&image.url, storage)?;
+            let local = media_map.get(&url)?;
+            blob_exists(conn, &local.cid).then(|| local.cid.clone())
+        })?;
+
+    let localized =
+        external_media_url(&image.url, storage).and_then(|url| media_map.get(&url).cloned());
+    Some(StoredImage {
+        url: String::new(),
+        alt: image.alt.clone(),
+        cid: Some(cid),
+        width: image.width.or(localized.as_ref().and_then(|m| m.width)),
+        height: image.height.or(localized.as_ref().and_then(|m| m.height)),
+    })
+}
+
+fn resolve_profile_media(
+    conn: &Connection,
+    raw: Option<&str>,
+    media_map: &HashMap<String, LocalizedMedia>,
+    storage: &StorageConfig,
+) -> Option<String> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Some(cid) = local_blob_cid(raw, storage) {
+        return blob_exists(conn, &cid).then(|| format!("cid:{cid}"));
+    }
+    let url = external_media_url(raw, storage)?;
+    let local = media_map.get(&url)?;
+    blob_exists(conn, &local.cid).then(|| format!("cid:{}", local.cid))
 }
 
 fn format_post_text(post: &UnifiedPost) -> String {
@@ -1327,6 +1785,74 @@ fn is_challenge_comment(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Campus-sync is the only component allowed to read upstream comments. When a
+/// pending migration challenge comment is seen, record proof locally so the
+/// closed open-campus server can apply the claim without any network access.
+fn record_challenge_verification(
+    conn: &Connection,
+    platform: &str,
+    comment: &UnifiedComment,
+) -> Result<()> {
+    if comment.is_anonymous {
+        return Ok(());
+    }
+    let Some(uid) = comment.author_id else {
+        return Ok(());
+    };
+    let uid = uid.to_string();
+    let now = Utc::now().to_rfc3339();
+    let mut stmt = conn.prepare(
+        "SELECT id, challenge_code, created_at FROM claim_challenges
+         WHERE platform = ?1 AND external_uid = ?2 AND status = 'pending'
+           AND expires_at > ?3
+           AND (target_post_id IS NULL OR target_post_id = ?4)",
+    )?;
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map(params![platform, uid, now, comment.post_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .filter_map(std::result::Result::ok)
+        .collect();
+    drop(stmt);
+
+    for (challenge_id, challenge_code, challenge_created_at) in rows {
+        if !comment.content.contains(&challenge_code) {
+            continue;
+        }
+        let Ok(challenge_created) = chrono::DateTime::parse_from_rfc3339(&challenge_created_at)
+        else {
+            continue;
+        };
+        if comment.created_at < challenge_created.with_timezone(&Utc) - Duration::seconds(60) {
+            continue;
+        }
+        let evidence = serde_json::json!({
+            "commentId": comment.id,
+            "postId": comment.post_id,
+            "authorId": uid,
+            "createdAt": comment.created_at.to_rfc3339(),
+        });
+        conn.execute(
+            "INSERT INTO claim_verifications (
+                challenge_id, platform, external_uid, post_id, verified, evidence_json, verified_at
+             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
+             ON CONFLICT(challenge_id) DO UPDATE SET
+                verified = 1,
+                evidence_json = excluded.evidence_json,
+                verified_at = excluded.verified_at",
+            params![
+                challenge_id,
+                platform,
+                uid,
+                comment.post_id,
+                evidence.to_string(),
+                now,
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn is_external_item_suppressed(conn: &Connection, external_id: &str) -> bool {
@@ -1421,7 +1947,7 @@ fn resolve_external_actor(
         };
 
         let bio = match platform {
-            "dlxy" => "来自哆啦校园「校圈」的匿名内容镜像",
+            "dlxy" => "来自哆啦校圈的匿名内容镜像",
             "xym" => "来自校园喵「校园社区」的匿名内容镜像",
             _ => "旧平台匿名内容镜像",
         };
@@ -1494,7 +2020,7 @@ fn resolve_external_actor(
                 let _ = conn.execute(
                     "UPDATE external_identities
                      SET last_ext_nickname = ?1,
-                         last_ext_avatar = COALESCE(?2, last_ext_avatar),
+                         last_ext_avatar = ?2,
                          last_ext_profile_at = ?3
                      WHERE platform = ?4 AND external_uid = ?5",
                     params![
@@ -1516,14 +2042,19 @@ fn resolve_external_actor(
             let _ = conn.execute(
                 "UPDATE users
                  SET display_name = ?1,
-                     avatar_url = COALESCE(?2, avatar_url)
+                     avatar_url = CASE
+                         WHEN ?2 IS NOT NULL THEN ?2
+                         WHEN avatar_url LIKE '%/proxy/image?%' THEN NULL
+                         WHEN avatar_url LIKE 'http%' AND avatar_url NOT LIKE '%/blobs/%' THEN NULL
+                         ELSE avatar_url
+                     END
                  WHERE did = ?3 AND lifecycle_state = 'shadow'",
                 params![display_name, resolved_avatar, shadow_did],
             );
             let _ = conn.execute(
                 "UPDATE external_identities
                  SET last_ext_nickname = ?1,
-                     last_ext_avatar = COALESCE(?2, last_ext_avatar),
+                     last_ext_avatar = ?2,
                      last_ext_profile_at = ?3
                  WHERE platform = ?4 AND external_uid = ?5",
                 params![
@@ -1535,12 +2066,13 @@ fn resolve_external_actor(
                 ],
             );
         } else if let Some(av) = resolved_avatar {
-            // Backfill avatar if shadow has none, or upgrade legacy proxy URL to localized blob URL.
+            // Backfill a local avatar when the shadow has none, or replace any legacy
+            // external/proxy URL with the localized blob URL.
             let _ = conn.execute(
                 "UPDATE users
                  SET avatar_url = CASE
                      WHEN avatar_url IS NULL THEN ?1
-                     WHEN avatar_url LIKE '%/proxy/image?%' AND ?1 LIKE '%/blobs/%' THEN ?1
+                     WHEN avatar_url NOT LIKE '%/blobs/%' THEN ?1
                      ELSE avatar_url
                  END
                  WHERE did = ?2 AND lifecycle_state = 'shadow'",
@@ -1559,7 +2091,7 @@ fn resolve_external_actor(
         return ActorOutcome::Skip;
     };
     let bio = match platform {
-        "dlxy" => "来自哆啦校园「校圈」的自动同步镜像账号 · 原账号本人可认领迁移或一键下架",
+        "dlxy" => "来自哆啦校圈的自动同步镜像账号 · 原账号本人可认领迁移或一键下架",
         "xym" => "来自校园喵「校园社区」的自动同步镜像账号 · 原账号本人可认领迁移或一键下架",
         _ => "来自旧平台的自动同步镜像账号",
     };
@@ -1710,5 +2242,257 @@ mod tests {
 
         let pruned = store.prune_old_posts(7, false, false).unwrap();
         assert_eq!(pruned.deleted_posts, 2);
+    }
+
+    fn test_storage(dir: &tempfile::TempDir) -> StorageConfig {
+        StorageConfig {
+            db_path: dir.path().join("test.db"),
+            blob_dir: dir.path().join("blobs"),
+            public_url: "http://localhost:3000".to_owned(),
+            domain: "campus.local".to_owned(),
+            jwt_secret: None,
+            key_secret: None,
+        }
+    }
+
+    #[test]
+    fn strict_ingest_drops_media_without_local_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(&dir);
+        let store = SqliteStore::open(storage).unwrap();
+        let cfg = AppConfig::default();
+        store.register_sources(&cfg, &HashMap::new()).unwrap();
+
+        let post = UnifiedPost {
+            id: "1".to_owned(),
+            driver: DriverKind::Xym,
+            school_id: 3,
+            author: "外校同学".to_owned(),
+            author_id: Some(101),
+            author_avatar: Some("https://img.example/avatar.jpg".to_owned()),
+            is_anonymous: false,
+            title: None,
+            topic_id: None,
+            content: "没有本地化的图片".to_owned(),
+            tags: vec![],
+            images: vec!["https://img.example/photo.jpg".to_owned()],
+            created_at: Utc::now(),
+            is_pinned: false,
+            like_count: 0,
+            comments: vec![],
+        };
+
+        store
+            .ingest_posts(
+                "ncut-xym",
+                &cfg.sources["ncut-xym"],
+                &[post],
+                &HashMap::new(),
+            )
+            .unwrap();
+
+        let (images_json, avatar): (String, Option<String>) = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT p.images_json, u.avatar_url
+                     FROM posts p JOIN users u ON u.did = p.author_did
+                     WHERE p.external_id = 'xym:post:1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(images_json, "[]");
+        assert!(avatar.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn backfill_rewrites_cached_media_and_drops_unknown_external_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(&dir);
+        let store = SqliteStore::open(storage.clone()).unwrap();
+
+        let bytes = b"\x89PNG\r\n\x1a\nbackfill-test";
+        let cid = cid_from_bytes(bytes);
+        std::fs::create_dir_all(&storage.blob_dir).unwrap();
+        let file_path = storage.blob_dir.join(&cid);
+        std::fs::write(&file_path, bytes).unwrap();
+
+        let cached_url = "https://img.example/cached.jpg";
+        let unknown_url = "https://img.example/unknown.jpg";
+        let mut localized = HashMap::new();
+        localized.insert(
+            cached_url.to_owned(),
+            LocalizedMedia {
+                url: cached_url.to_owned(),
+                cid: cid.clone(),
+                mime_type: "image/png".to_owned(),
+                size: bytes.len(),
+                file_path,
+                width: Some(10),
+                height: Some(20),
+                from_cache: false,
+            },
+        );
+        store.persist_localized_media(&localized).unwrap();
+        let media_map = store.lookup_media_cache(&[cached_url.to_owned()]).unwrap();
+
+        let images = vec![
+            StoredImage {
+                url: cached_url.to_owned(),
+                alt: "缓存图".to_owned(),
+                cid: None,
+                width: None,
+                height: None,
+            },
+            StoredImage {
+                url: unknown_url.to_owned(),
+                alt: "无法下载".to_owned(),
+                cid: None,
+                width: None,
+                height: None,
+            },
+        ];
+        let proxy_avatar = format!(
+            "http://localhost:3000/proxy/image?url={}&sig=deadbeef",
+            urlencoding::encode(cached_url)
+        );
+
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO users (did, handle, created_at) VALUES ('did:test:a', 'a.test', '2026-01-01T00:00:00Z')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO users (did, handle, created_at) VALUES ('did:test:b', 'b.test', '2026-01-01T00:00:00Z')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO posts (uri, rkey, cid, author_did, text, images_json, source, external_id, created_at)
+                     VALUES ('at://did:test:a/app.bsky.feed.post/1', '1', 'bafkreitest', 'did:test:a', 'legacy',
+                             ?1, 'xym', 'xym:post:1', '2026-01-01T00:00:00Z')",
+                    params![serde_json::to_string(&images).unwrap()],
+                )?;
+                conn.execute(
+                    "UPDATE users SET avatar_url = ?1, banner_url = ?2 WHERE did = 'did:test:a'",
+                    params![proxy_avatar, unknown_url],
+                )?;
+                conn.execute(
+                    "INSERT INTO external_identities (
+                        platform, external_uid, shadow_did, last_ext_avatar, last_ext_profile_at
+                     ) VALUES ('xym', '42', 'did:test:b', ?1, '2026-01-01T00:00:00Z')",
+                    params![unknown_url],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let before = store.audit_media().unwrap();
+        assert!(!before.external_refs.is_empty());
+
+        let report = store.apply_media_backfill(&media_map).unwrap();
+        assert_eq!(report.images_dropped, 1);
+        assert_eq!(report.avatars_dropped, 0);
+        assert_eq!(report.banners_dropped, 1);
+
+        store
+            .with_conn(|conn| {
+                let images_json: String = conn.query_row(
+                    "SELECT images_json FROM posts WHERE external_id = 'xym:post:1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let images: Vec<StoredImage> = serde_json::from_str(&images_json)?;
+                assert_eq!(images.len(), 1);
+                assert_eq!(images[0].cid.as_deref(), Some(cid.as_str()));
+                assert!(images[0].url.is_empty());
+                assert!(!images_json.contains("http"));
+
+                let avatar: Option<String> = conn.query_row(
+                    "SELECT avatar_url FROM users WHERE did = 'did:test:a'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let banner: Option<String> = conn.query_row(
+                    "SELECT banner_url FROM users WHERE did = 'did:test:a'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let ext_avatar: Option<String> = conn.query_row(
+                    "SELECT last_ext_avatar FROM external_identities WHERE platform = 'xym' AND external_uid = '42'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(avatar, Some(format!("cid:{cid}")));
+                assert!(banner.is_none());
+                assert!(ext_avatar.is_none());
+                Ok(())
+            })
+            .unwrap();
+
+        let after = store.audit_media().unwrap();
+        assert!(after.external_refs.is_empty(), "{:?}", after.external_refs);
+        assert!(
+            after.missing_blob_refs.is_empty(),
+            "{:?}",
+            after.missing_blob_refs
+        );
+    }
+
+    #[test]
+    fn challenge_comment_records_verification_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(&dir);
+        let store = SqliteStore::open(storage).unwrap();
+        let now = Utc::now();
+        let code = "OC-ABCDE";
+        let comment = UnifiedComment {
+            id: "9001".to_owned(),
+            post_id: "100".to_owned(),
+            parent_id: None,
+            reply_to: None,
+            author: "验证同学".to_owned(),
+            author_id: Some(42),
+            author_avatar: None,
+            is_anonymous: false,
+            content: format!("验证一下 {code}"),
+            like_count: 0,
+            images: vec![],
+            created_at: now,
+        };
+
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO claim_challenges (
+                        id, requester_ip_hash, platform, external_uid, action,
+                        challenge_code, target_post_id, status, expires_at, created_at
+                     ) VALUES ('ch-1', 'ip', 'xym', '42', 'claim_upgrade',
+                               ?1, '100', 'pending', ?2, ?3)",
+                    params![
+                        code,
+                        (now + Duration::minutes(10)).to_rfc3339(),
+                        now.to_rfc3339()
+                    ],
+                )?;
+                record_challenge_verification(conn, "xym", &comment)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let verified: i64 = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT verified FROM claim_verifications WHERE challenge_id = 'ch-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(verified, 1);
     }
 }

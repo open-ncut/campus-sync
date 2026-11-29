@@ -117,6 +117,24 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// 回填历史外链图片/头像：下载为本地 Blob，失败项直接丢弃，绝不保留外链
+    BackfillMedia {
+        /// 只统计，不下载、不写库
+        #[arg(long)]
+        dry_run: bool,
+
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 审计媒体引用：存在外链或缺失 Blob 时返回非 0
+    Audit {
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -376,6 +394,78 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Commands::BackfillMedia { dry_run, json } => {
+            let cfg = load_effective_config(
+                &config_path,
+                db_override.as_deref(),
+                blob_override.as_deref(),
+            )?;
+            let engine = SyncEngine::new(cfg)?;
+            let report = engine.backfill_media(dry_run).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if dry_run {
+                println!(
+                    "[dry-run] 发现 {} 个待本地化外链，其中 {} 个已命中缓存，{} 个需要下载",
+                    report.urls_found,
+                    report.urls_cached,
+                    report.urls_found.saturating_sub(report.urls_cached)
+                );
+            } else {
+                println!(
+                    "媒体回填完成：外链 {}，缓存命中 {}，下载 {}，失败 {}；帖子更新 {}，丢弃图片 {}；用户更新 {}，丢弃头像 {}，丢弃横幅 {}",
+                    report.urls_found,
+                    report.urls_cached,
+                    report.urls_downloaded,
+                    report.urls_failed,
+                    report.posts_updated,
+                    report.images_dropped,
+                    report.users_updated,
+                    report.avatars_dropped,
+                    report.banners_dropped,
+                );
+                for url in &report.failures {
+                    println!("  [FAILED]  {url}");
+                }
+            }
+            if report.urls_failed > 0 {
+                bail!(
+                    "media backfill completed with {} failed downloads",
+                    report.urls_failed
+                );
+            }
+            Ok(())
+        }
+        Commands::Audit { json } => {
+            let cfg = load_effective_config(
+                &config_path,
+                db_override.as_deref(),
+                blob_override.as_deref(),
+            )?;
+            let store = SqliteStore::open(cfg.storage)?;
+            let report = store.audit_media()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "媒体审计：引用 {} 个，本地 {} 个，外链 {} 个，缺失 Blob {} 个",
+                    report.total_refs,
+                    report.local_refs,
+                    report.external_refs.len(),
+                    report.missing_blob_refs.len()
+                );
+                for item in &report.external_refs {
+                    println!("  [EXTERNAL]  {item}");
+                }
+                for item in &report.missing_blob_refs {
+                    println!("  [MISSING]  {item}");
+                }
+            }
+            if !report.external_refs.is_empty() || !report.missing_blob_refs.is_empty() {
+                bail!("media audit failed: external or missing media references remain");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -409,7 +499,7 @@ fn cmd_init(path: &Path, force: bool) -> Result<()> {
     cfg.save_atomic(path)?;
     println!("已初始化配置：{}", path.display());
     println!(
-        "  默认启用：ncut-dlxy (北方工业大学·校圈 id=12), ncut-xym (北方工业大学·校园喵 id=3)"
+        "  默认启用：ncut-dlxy (北方工业大学·哆啦校圈 id=12), ncut-xym (北方工业大学·校园喵 id=3)"
     );
     println!(
         "  其余 14 所校园喵高校已内置为可选模板，运行 `campus-sync config list` 查看，`campus-sync config enable <key>` 一键启用。"

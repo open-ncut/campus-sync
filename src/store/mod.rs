@@ -4,5 +4,6 @@ pub mod plc;
 pub mod sqlite;
 
 pub use sqlite::{
-    BlobVerifyReport, IngestStats, PruneReport, SourceStatusRow, SqliteStore, SyncRunRow,
+    BackfillReport, BlobVerifyReport, IngestStats, MediaAuditReport, PruneReport, SourceStatusRow,
+    SqliteStore, SyncRunRow,
 };

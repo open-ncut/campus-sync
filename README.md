@@ -40,14 +40,22 @@ cargo run -- daemon
 | `campus-sync export [--source <key>] -o backup.jsonl` | 导出帖子与评论树为 JSONL 归档 |
 | `campus-sync prune [--older-than-days 14] [--dry-run]` | 清理无本地互动的旧外校帖 |
 | `campus-sync verify [--json]` | 校验本地 `blobs/` 文件与 CID 哈希完整性 |
+| `campus-sync backfill-media [--dry-run] [--json]` | 回填历史外链图片/头像为本地 Blob，失败项直接丢弃 |
+| `campus-sync audit [--json]` | 审计媒体引用，存在外链或缺失 Blob 时返回非 0 |
+
+## 封闭媒体策略
+
+`campus-sync` 是唯一允许访问外部图床/平台的组件。所有图片、头像与校徽都会先下载为内容寻址的本地 Blob，再写入数据库；数据库中的媒体引用只保留 `cid` 或本地 `/blobs/<cid>`。
+
+- 下载失败的图片会被直接丢弃，绝不再写入 `/proxy/image` 或原始外链。
+- `--no-media` 只复用已有 `media_cache`，不会生成外链兜底。
+- 从旧版本升级时，先执行 `campus-sync backfill-media --dry-run` 查看缺口，再执行 `campus-sync backfill-media` 完成本地化；最后用 `campus-sync audit` 确认没有外链或缺失 Blob。
+- 迁移认领评论也由 `campus-sync` 在同步时记录到 `claim_verifications`，open-campus 只读本地结果，不再直连上游平台。
 
 ## 与 open-campus 配合使用
 
 - 默认 `sources.toml` 指向 `../open-campus/server/data/open-campus.db` 与 `../open-campus/server/data/blobs`（可通过 `--db` / `--blob-dir` 或环境变量 `OPEN_CAMPUS_DB_PATH` / `OPEN_CAMPUS_BLOB_DIR` 覆盖）。
-- 若完全交由 `campus-sync daemon` 负责同步，可在启动 `open-campus` 后端时关闭内置同步：
-  ```bash
-  OPEN_CAMPUS_DLXY_ENABLED=false OPEN_CAMPUS_XYM_ENABLED=false just server
-  ```
+- open-campus 后端不再包含内置同步逻辑，媒体与外部内容全部由 `campus-sync` 注入；可直接运行 `just server`。
 - 默认首页（`all` / `campus-wall` / `xym`）仅包含本地原创与 `pinned = true` 的默认源（北方工业大学）；其他已启用学校会作为可选 Feed（如 `xym-15`）出现在前端「Feeds」发现页，支持按校名搜索与一键 Pin。
 
 ## 开发命令

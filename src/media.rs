@@ -26,11 +26,11 @@ pub struct MediaBatchStats {
     pub cache_hits: usize,
     pub failed: usize,
     pub bytes_downloaded: u64,
+    pub failed_urls: Vec<String>,
 }
 
 #[derive(Clone)]
 pub struct MediaLocalizer {
-    client: Client,
     blob_dir: PathBuf,
     cfg: MediaConfig,
     #[cfg(test)]
@@ -39,15 +39,7 @@ pub struct MediaLocalizer {
 
 impl MediaLocalizer {
     pub fn new(blob_dir: PathBuf, cfg: MediaConfig) -> Result<Self> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(cfg.timeout_secs.max(5)))
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .user_agent(concat!("campus-sync/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .context("failed to build media HTTP client")?;
         Ok(Self {
-            client,
             blob_dir,
             cfg,
             #[cfg(test)]
@@ -81,10 +73,6 @@ impl MediaLocalizer {
         #[cfg(test)]
         let allow_loopback = self.allow_loopback;
 
-        if !allow_loopback && is_forbidden_host(parsed.host_str()) {
-            bail!("blocked private/loopback media host for URL: {url}");
-        }
-
         let max_attempts = 2u32;
         let mut last_err = None;
         for attempt in 0..max_attempts {
@@ -92,7 +80,7 @@ impl MediaLocalizer {
                 let backoff = Duration::from_millis(300 * (1u64 << (attempt - 1)));
                 tokio::time::sleep(backoff).await;
             }
-            match self.download_once(url, &parsed).await {
+            match self.download_once(url, &parsed, allow_loopback).await {
                 Ok(media) => return Ok(media),
                 Err((err, retryable)) if retryable && attempt + 1 < max_attempts => {
                     last_err = Some(err);
@@ -103,24 +91,76 @@ impl MediaLocalizer {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("media download failed for {url}")))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn download_once(
         &self,
         original_url: &str,
         parsed: &reqwest::Url,
+        allow_loopback: bool,
     ) -> std::result::Result<LocalizedMedia, (anyhow::Error, bool)> {
-        let resp = self
-            .client
-            .get(parsed.clone())
-            .header(reqwest::header::ACCEPT, "image/*,*/*;q=0.8")
-            .send()
-            .await
-            .map_err(|e| {
-                let retryable = e.is_timeout() || e.is_connect() || e.is_request();
-                (
-                    anyhow::Error::new(e).context(format!("HTTP GET failed for {original_url}")),
-                    retryable,
-                )
-            })?;
+        let mut current = parsed.clone();
+        let mut redirects = 0usize;
+        let resp = loop {
+            let (host, port) = media_target(&current, allow_loopback).map_err(|e| (e, false))?;
+            let addrs = resolve_public_addrs(&host, port, allow_loopback)
+                .await
+                .map_err(|e| (e, false))?;
+            let client = Client::builder()
+                .resolve_to_addrs(&host, &addrs)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(self.cfg.timeout_secs.max(5)))
+                .user_agent(concat!("campus-sync/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|e| {
+                    (
+                        anyhow::Error::new(e).context("failed to build media HTTP client"),
+                        false,
+                    )
+                })?;
+            let resp = client
+                .get(current.clone())
+                .header(reqwest::header::ACCEPT, "image/*,*/*;q=0.8")
+                .send()
+                .await
+                .map_err(|e| {
+                    let retryable = e.is_timeout() || e.is_connect() || e.is_request();
+                    (
+                        anyhow::Error::new(e)
+                            .context(format!("HTTP GET failed for {original_url}")),
+                        retryable,
+                    )
+                })?;
+
+            if resp.status().is_redirection() {
+                if redirects >= 5 {
+                    return Err((
+                        anyhow::anyhow!("too many redirects for {original_url}"),
+                        false,
+                    ));
+                }
+                let Some(location) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                else {
+                    return Err((
+                        anyhow::anyhow!("redirect without Location for {original_url}"),
+                        false,
+                    ));
+                };
+                current = current.join(location).map_err(|e| {
+                    (
+                        anyhow::Error::new(e)
+                            .context(format!("invalid redirect target for {original_url}")),
+                        false,
+                    )
+                })?;
+                redirects += 1;
+                continue;
+            }
+            break resp;
+        };
 
         let status = resp.status();
         if !status.is_success() {
@@ -178,7 +218,12 @@ impl MediaLocalizer {
         let mime_type = match detected.mime {
             Some(m) => m.to_owned(),
             None => match header_mime.as_deref() {
-                Some(m) if m.starts_with("image/") => m.to_owned(),
+                Some(m)
+                    if m.starts_with("image/")
+                        && !matches!(m, "image/svg+xml" | "image/svg" | "image/xml") =>
+                {
+                    m.to_owned()
+                }
                 _ => {
                     return Err((
                         anyhow::anyhow!("non-image media payload for {original_url}"),
@@ -296,6 +341,7 @@ impl MediaLocalizer {
                 }
                 Ok((url, Err(err))) => {
                     stats.failed += 1;
+                    stats.failed_urls.push(url.clone());
                     tracing::warn!("Media download failed for {url}: {err}");
                 }
                 Err(join_err) => {
@@ -318,6 +364,93 @@ fn normalize_media_url(url: &str) -> String {
     }
 }
 
+fn media_target(url: &reqwest::Url, allow_loopback: bool) -> Result<(String, u16)> {
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("unsupported media URL scheme: {}", url.scheme());
+    }
+    let host = url.host_str().context("media URL has no host")?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if !allow_loopback && is_forbidden_host(Some(host)) {
+        bail!("blocked private/loopback media host: {host}");
+    }
+    let port = url
+        .port_or_known_default()
+        .context("media URL has no port")?;
+    Ok((host.to_owned(), port))
+}
+
+async fn resolve_public_addrs(
+    host: &str,
+    port: u16,
+    allow_loopback: bool,
+) -> Result<Vec<std::net::SocketAddr>> {
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("DNS lookup failed for media host {host}"))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("DNS lookup returned no addresses for media host {host}");
+    }
+    if !allow_loopback {
+        let host_is_ip_literal = host.parse::<std::net::IpAddr>().is_ok();
+        for addr in &addrs {
+            let ip = addr.ip();
+            // TUN/fake-ip proxy ranges (Clash/Mihomo/sing-box) are legitimate for
+            // hostnames; only reject them when the URL used a literal IP.
+            if is_private_media_ip(ip) && (host_is_ip_literal || !is_fake_ip(ip)) {
+                bail!("blocked media host {host}: resolved to private address {ip}");
+            }
+        }
+    }
+    Ok(addrs)
+}
+
+fn is_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 198 && (octets[1] & 0xfe) == 18
+        }
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| is_fake_ip(std::net::IpAddr::V4(v4))),
+    }
+}
+
+fn is_private_media_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+                || (octets[0] & 0xf0) == 240
+                || octets[0] == 0
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_media_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
 fn is_forbidden_host(host: Option<&str>) -> bool {
     let Some(h) = host else {
         return true;
@@ -327,23 +460,13 @@ fn is_forbidden_host(host: Option<&str>) -> bool {
         .to_ascii_lowercase();
     if lower == "localhost"
         || lower.ends_with(".localhost")
-        || lower.rsplit('.').next() == Some("local")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
     {
         return true;
     }
     if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_multicast()
-            }
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
-            }
-        };
+        return is_private_media_ip(ip);
     }
     false
 }
@@ -480,6 +603,26 @@ mod tests {
         0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
         b'R', 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x08, 0x02, 0x00, 0x00, 0x00,
     ];
+
+    #[test]
+    fn rejects_private_media_targets() {
+        for raw in [
+            "http://127.0.0.1/a.jpg",
+            "http://localhost/a.jpg",
+            "http://192.168.1.10/a.jpg",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/a.jpg",
+            "file:///etc/passwd",
+        ] {
+            let url = reqwest::Url::parse(raw).unwrap();
+            assert!(
+                media_target(&url, false).is_err(),
+                "expected blocked: {raw}"
+            );
+        }
+        let public = reqwest::Url::parse("https://img.example.com/a.jpg").unwrap();
+        assert!(media_target(&public, false).is_ok());
+    }
 
     #[test]
     fn sniffs_png_and_gif_dimensions() {

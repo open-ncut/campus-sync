@@ -2,7 +2,7 @@ use crate::config::{AppConfig, SourceConfig};
 use crate::driver::{FetchOptions, UnifiedPost, driver_for};
 use crate::media::{MediaBatchStats, MediaLocalizer};
 use crate::rate_limit::DriverRateLimiter;
-use crate::store::{IngestStats, SqliteStore};
+use crate::store::{BackfillReport, IngestStats, SqliteStore};
 use anyhow::Result;
 use chrono::Utc;
 use serde::Serialize;
@@ -133,6 +133,60 @@ impl SyncEngine {
         }
         self.store.register_sources(&self.cfg, &logo_cids)?;
         Ok(())
+    }
+
+    /// One-time migration for databases populated before media localization became
+    /// mandatory. Downloads legacy external URLs, rewrites every media reference to
+    /// a local blob, and drops anything that cannot be localized.
+    pub async fn backfill_media(&self, dry_run: bool) -> Result<BackfillReport> {
+        if !dry_run {
+            self.sync_source_registry(true, false).await?;
+        }
+
+        let urls = self.store.legacy_media_urls()?;
+        let cached = self.store.lookup_media_cache(&urls)?;
+        let cached: HashMap<String, _> = cached
+            .into_iter()
+            .filter(|(_, media)| media.file_path.exists())
+            .collect();
+        let mut report = BackfillReport {
+            dry_run,
+            urls_found: urls.len(),
+            urls_cached: cached.len(),
+            ..BackfillReport::default()
+        };
+        if dry_run {
+            return Ok(report);
+        }
+
+        let missing: Vec<String> = urls
+            .into_iter()
+            .filter(|url| !cached.contains_key(url))
+            .collect();
+        let mut media_map = cached;
+        if !missing.is_empty() {
+            let (localized, stats) = self.media.localize_batch(&missing, &media_map).await;
+            report.urls_downloaded = stats.downloaded;
+            report.urls_failed = stats.failed;
+            report.failures = stats.failed_urls;
+            if let Err(err) = self.store.persist_localized_media(&localized) {
+                warn!("Failed to persist backfilled media metadata: {err:#}");
+            }
+            media_map.extend(localized);
+        }
+
+        let db_report = self.store.apply_media_backfill(&media_map)?;
+        report.posts_scanned = db_report.posts_scanned;
+        report.posts_updated = db_report.posts_updated;
+        report.images_kept = db_report.images_kept;
+        report.images_dropped = db_report.images_dropped;
+        report.users_scanned = db_report.users_scanned;
+        report.users_updated = db_report.users_updated;
+        report.avatars_dropped = db_report.avatars_dropped;
+        report.banners_dropped = db_report.banners_dropped;
+        report.external_identities_updated = db_report.external_identities_updated;
+        report.external_avatars_dropped = db_report.external_avatars_dropped;
+        Ok(report)
     }
 
     #[allow(clippy::too_many_lines)]
