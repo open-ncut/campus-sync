@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, SourceConfig, StorageConfig};
 use crate::driver::{UnifiedComment, UnifiedPost};
-use crate::media::LocalizedMedia;
+use crate::media::{LocalizedMedia, MediaFailure};
 use crate::store::archive::{ExportedComment, ExportedPost};
 use crate::store::cid::cid_from_bytes;
 use crate::store::plc::create_plc_identity;
@@ -306,6 +306,19 @@ CREATE TABLE IF NOT EXISTS media_cache (
     downloaded_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS media_failures (
+    url TEXT PRIMARY KEY,
+    source_key TEXT,
+    error TEXT NOT NULL,
+    permanent INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    first_seen_at TEXT NOT NULL,
+    last_tried_at TEXT NOT NULL,
+    retry_after TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_failures_retry ON media_failures(retry_after);
+CREATE INDEX IF NOT EXISTS idx_media_failures_source ON media_failures(source_key, retry_after);
+
 CREATE TABLE IF NOT EXISTS sync_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source_key TEXT NOT NULL,
@@ -316,7 +329,10 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     comments_upserted INTEGER NOT NULL DEFAULT 0,
     media_downloaded INTEGER NOT NULL DEFAULT 0,
     media_cached INTEGER NOT NULL DEFAULT 0,
+    media_failed INTEGER NOT NULL DEFAULT 0,
+    media_cooldown INTEGER NOT NULL DEFAULT 0,
     bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+    warnings_json TEXT,
     status TEXT NOT NULL,
     error TEXT
 );
@@ -355,6 +371,8 @@ pub struct SourceStatusRow {
     pub pinned: bool,
     pub last_post_id: Option<String>,
     pub posts_synced: i64,
+    /// Active (within cooldown) media download failures attributed to this source.
+    pub media_failures: i64,
     pub last_synced_at: Option<String>,
     pub last_error: Option<String>,
 }
@@ -370,9 +388,37 @@ pub struct SyncRunRow {
     pub comments_upserted: i64,
     pub media_downloaded: i64,
     pub media_cached: i64,
+    pub media_failed: i64,
+    pub media_cooldown: i64,
     pub bytes_downloaded: i64,
+    pub warnings: Vec<String>,
     pub status: String,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaFailureRow {
+    pub url: String,
+    pub source_key: Option<String>,
+    pub error: String,
+    pub permanent: bool,
+    pub attempts: i64,
+    pub first_seen_at: String,
+    pub last_tried_at: String,
+    pub retry_after: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaFailureCount {
+    pub source_key: Option<String>,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MediaFailureSummary {
+    pub total: i64,
+    pub active: i64,
+    pub by_source: Vec<MediaFailureCount>,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -404,6 +450,8 @@ pub struct BackfillReport {
     pub urls_cached: usize,
     pub urls_downloaded: usize,
     pub urls_failed: usize,
+    /// URLs skipped because they are inside an active media-failure cooldown.
+    pub urls_cooldown: usize,
     pub posts_scanned: usize,
     pub posts_updated: usize,
     pub images_kept: usize,
@@ -593,15 +641,203 @@ impl SqliteStore {
         })
     }
 
-    pub fn persist_localized_media(&self, items: &HashMap<String, LocalizedMedia>) -> Result<()> {
-        let new_items: Vec<&LocalizedMedia> = items.values().filter(|m| !m.from_cache).collect();
-        if new_items.is_empty() {
+    /// Return the negative-cache entries for `urls` that are still inside their cooldown window.
+    pub fn active_media_failures(
+        &self,
+        urls: &[String],
+    ) -> Result<HashMap<String, MediaFailureRow>> {
+        if urls.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let mut out = HashMap::new();
+            let mut stmt = conn.prepare(
+                "SELECT url, source_key, error, permanent, attempts,
+                        first_seen_at, last_tried_at, retry_after
+                 FROM media_failures
+                 WHERE url = ?1 AND retry_after > ?2",
+            )?;
+            for url in urls {
+                let trimmed = url.trim();
+                if trimmed.is_empty() || out.contains_key(trimmed) {
+                    continue;
+                }
+                if let Some(row) = stmt
+                    .query_row(params![trimmed, now], |r| {
+                        Ok(MediaFailureRow {
+                            url: r.get(0)?,
+                            source_key: r.get(1)?,
+                            error: r.get(2)?,
+                            permanent: r.get::<_, i64>(3)? != 0,
+                            attempts: r.get(4)?,
+                            first_seen_at: r.get(5)?,
+                            last_tried_at: r.get(6)?,
+                            retry_after: r.get(7)?,
+                        })
+                    })
+                    .optional()?
+                {
+                    out.insert(trimmed.to_owned(), row);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Record failed media downloads in the negative cache, extending cooldowns and attempts.
+    pub fn record_media_failures(
+        &self,
+        source_key: Option<&str>,
+        failures: &[MediaFailure],
+    ) -> Result<()> {
+        if failures.is_empty() {
             return Ok(());
         }
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for failure in failures {
+                let url = failure.url.trim();
+                if url.is_empty() {
+                    continue;
+                }
+                let retry_after =
+                    (now + Duration::seconds(failure.cooldown_secs.max(0))).to_rfc3339();
+                tx.execute(
+                    "INSERT INTO media_failures (
+                        url, source_key, error, permanent, attempts,
+                        first_seen_at, last_tried_at, retry_after
+                     ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, ?6)
+                     ON CONFLICT(url) DO UPDATE SET
+                        source_key = COALESCE(excluded.source_key, media_failures.source_key),
+                        error = excluded.error,
+                        permanent = excluded.permanent,
+                        attempts = media_failures.attempts + 1,
+                        last_tried_at = excluded.last_tried_at,
+                        retry_after = excluded.retry_after",
+                    params![
+                        url,
+                        source_key,
+                        failure.error,
+                        i64::from(failure.permanent),
+                        now_str,
+                        retry_after,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn media_failure_summary(&self) -> Result<MediaFailureSummary> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let total = conn.query_row("SELECT COUNT(*) FROM media_failures", [], |r| r.get(0))?;
+            let active = conn.query_row(
+                "SELECT COUNT(*) FROM media_failures WHERE retry_after > ?1",
+                params![now],
+                |r| r.get(0),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT source_key, COUNT(*)
+                 FROM media_failures
+                 WHERE retry_after > ?1
+                 GROUP BY source_key
+                 ORDER BY COUNT(*) DESC, source_key",
+            )?;
+            let by_source = stmt
+                .query_map(params![now], |r| {
+                    Ok(MediaFailureCount {
+                        source_key: r.get(0)?,
+                        count: r.get(1)?,
+                    })
+                })?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            Ok(MediaFailureSummary {
+                total,
+                active,
+                by_source,
+            })
+        })
+    }
+
+    /// List negative-cache entries, optionally including expired ones and filtering by source.
+    pub fn list_media_failures(
+        &self,
+        include_expired: bool,
+        source_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MediaFailureRow>> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT url, source_key, error, permanent, attempts,
+                        first_seen_at, last_tried_at, retry_after
+                 FROM media_failures
+                 WHERE (?1 = 1 OR retry_after > ?2)
+                   AND (?3 IS NULL OR source_key = ?3)
+                 ORDER BY retry_after DESC, url
+                 LIMIT ?4",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        i64::from(include_expired),
+                        now,
+                        source_key,
+                        limit.max(1) as i64,
+                    ],
+                    |r| {
+                        Ok(MediaFailureRow {
+                            url: r.get(0)?,
+                            source_key: r.get(1)?,
+                            error: r.get(2)?,
+                            permanent: r.get::<_, i64>(3)? != 0,
+                            attempts: r.get(4)?,
+                            first_seen_at: r.get(5)?,
+                            last_tried_at: r.get(6)?,
+                            retry_after: r.get(7)?,
+                        })
+                    },
+                )?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            Ok(rows)
+        })
+    }
+
+    /// Clear negative-cache entries (all sources, or a single source). Returns rows removed.
+    pub fn clear_media_failures(&self, source_key: Option<&str>) -> Result<usize> {
+        self.with_conn(|conn| {
+            let removed = conn.execute(
+                "DELETE FROM media_failures WHERE (?1 IS NULL OR source_key = ?1)",
+                params![source_key],
+            )?;
+            Ok(removed)
+        })
+    }
+
+    pub fn persist_localized_media(&self, items: &HashMap<String, LocalizedMedia>) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let new_items: Vec<&LocalizedMedia> = items.values().filter(|m| !m.from_cache).collect();
         let now = Utc::now().to_rfc3339();
         let uploader = format!("did:web:{}", self.storage.domain);
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Any URL that resolves to a local blob leaves the negative cache, even if the
+            // blob itself was a cache hit.
+            for m in items.values() {
+                tx.execute(
+                    "DELETE FROM media_failures WHERE url = ?1",
+                    params![m.url.trim()],
+                )?;
+            }
             for m in new_items {
                 let path_str = m.file_path.to_string_lossy().to_string();
                 tx.execute(
@@ -869,6 +1105,9 @@ impl SqliteStore {
         ingest: &IngestStats,
         media_downloaded: usize,
         media_cached: usize,
+        media_failed: usize,
+        media_cooldown: usize,
+        warnings: &[String],
         bytes_downloaded: u64,
     ) -> Result<()> {
         let finished_at = Utc::now().to_rfc3339();
@@ -892,11 +1131,13 @@ impl SqliteStore {
                 upsert_sync_state_ok(&tx, platform, newest_id, total_posts, &finished_at)?;
             }
 
+            let warnings_json = serde_json::to_string(warnings).ok();
             tx.execute(
                 "INSERT INTO sync_runs (
                     source_key, started_at, finished_at, posts_fetched, posts_upserted,
-                    comments_upserted, media_downloaded, media_cached, bytes_downloaded, status, error
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ok', NULL)",
+                    comments_upserted, media_downloaded, media_cached, media_failed,
+                    media_cooldown, bytes_downloaded, warnings_json, status, error
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'ok', NULL)",
                 params![
                     source_key,
                     started_at,
@@ -906,7 +1147,10 @@ impl SqliteStore {
                     ingest.comments_upserted as i64,
                     media_downloaded as i64,
                     media_cached as i64,
+                    media_failed as i64,
+                    media_cooldown as i64,
                     bytes_downloaded as i64,
+                    warnings_json,
                 ],
             )?;
 
@@ -947,6 +1191,24 @@ impl SqliteStore {
     pub fn list_status(&self, cfg: &AppConfig) -> Result<Vec<SourceStatusRow>> {
         type StateTuple = (Option<String>, i64, Option<String>, Option<String>);
         self.with_conn(|conn| {
+            let now = Utc::now().to_rfc3339();
+            let mut failure_counts: HashMap<String, i64> = HashMap::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT source_key, COUNT(*)
+                     FROM media_failures
+                     WHERE retry_after > ?1 AND source_key IS NOT NULL
+                     GROUP BY source_key",
+                )?;
+                for row in stmt
+                    .query_map(params![now], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })?
+                    .flatten()
+                {
+                    failure_counts.insert(row.0, row.1);
+                }
+            }
             let mut rows = Vec::with_capacity(cfg.sources.len());
             for (key, src) in &cfg.sources {
                 let state: Option<StateTuple> = conn
@@ -980,6 +1242,7 @@ impl SqliteStore {
                     pinned: src.pinned,
                     last_post_id,
                     posts_synced,
+                    media_failures: failure_counts.get(key).copied().unwrap_or(0),
                     last_synced_at,
                     last_error,
                 });
@@ -1009,14 +1272,18 @@ impl SqliteStore {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, source_key, started_at, finished_at, posts_fetched, posts_upserted,
-                        comments_upserted, media_downloaded, media_cached, bytes_downloaded,
-                        status, error
+                        comments_upserted, media_downloaded, media_cached, media_failed,
+                        media_cooldown, bytes_downloaded, warnings_json, status, error
                  FROM sync_runs
                  ORDER BY id DESC
                  LIMIT ?1",
             )?;
             let rows = stmt
                 .query_map(params![limit.max(1) as i64], |r| {
+                    let warnings_json: Option<String> = r.get(12)?;
+                    let warnings = warnings_json
+                        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                        .unwrap_or_default();
                     Ok(SyncRunRow {
                         id: r.get(0)?,
                         source_key: r.get(1)?,
@@ -1027,9 +1294,12 @@ impl SqliteStore {
                         comments_upserted: r.get(6)?,
                         media_downloaded: r.get(7)?,
                         media_cached: r.get(8)?,
-                        bytes_downloaded: r.get(9)?,
-                        status: r.get(10)?,
-                        error: r.get(11)?,
+                        media_failed: r.get(9)?,
+                        media_cooldown: r.get(10)?,
+                        bytes_downloaded: r.get(11)?,
+                        warnings,
+                        status: r.get(13)?,
+                        error: r.get(14)?,
                     })
                 })?
                 .filter_map(std::result::Result::ok)
@@ -1541,6 +1811,27 @@ fn ensure_migrations(conn: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_posts_source_key ON posts(source_key, created_at DESC)",
         [],
     )?;
+
+    let mut run_cols = HashSet::new();
+    let mut stmt = conn.prepare("PRAGMA table_info(sync_runs)")?;
+    for name in stmt.query_map([], |r| r.get::<_, String>(1))?.flatten() {
+        run_cols.insert(name);
+    }
+    if !run_cols.contains("media_failed") {
+        conn.execute(
+            "ALTER TABLE sync_runs ADD COLUMN media_failed INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !run_cols.contains("media_cooldown") {
+        conn.execute(
+            "ALTER TABLE sync_runs ADD COLUMN media_cooldown INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !run_cols.contains("warnings_json") {
+        conn.execute("ALTER TABLE sync_runs ADD COLUMN warnings_json TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -2305,6 +2596,135 @@ mod tests {
             .unwrap();
         assert_eq!(images_json, "[]");
         assert!(avatar.is_none());
+    }
+
+    #[test]
+    fn media_failure_cache_tracks_cooldowns_and_clears_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(&dir);
+        let store = SqliteStore::open(storage.clone()).unwrap();
+
+        let failures = vec![
+            MediaFailure {
+                url: "https://dead.example/a.jpg".to_owned(),
+                error: "404 Not Found".to_owned(),
+                permanent: true,
+                cooldown_secs: 86_400,
+            },
+            MediaFailure {
+                url: "https://flaky.example/b.jpg".to_owned(),
+                error: "timed out".to_owned(),
+                permanent: false,
+                cooldown_secs: 3_600,
+            },
+        ];
+        store
+            .record_media_failures(Some("ncut-xym"), &failures)
+            .unwrap();
+        // A second failure bumps the attempt counter instead of duplicating the row.
+        store
+            .record_media_failures(Some("ncut-xym"), &failures[..1])
+            .unwrap();
+
+        let active = store
+            .active_media_failures(&[
+                "https://dead.example/a.jpg".to_owned(),
+                "https://missing.example/c.jpg".to_owned(),
+            ])
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active["https://dead.example/a.jpg"].attempts, 2);
+
+        let summary = store.media_failure_summary().unwrap();
+        assert_eq!((summary.total, summary.active), (2, 2));
+        assert_eq!(summary.by_source.len(), 1);
+        assert_eq!(summary.by_source[0].count, 2);
+
+        let bytes = b"\x89PNG\r\n\x1a\nmedia-failure-test";
+        let cid = cid_from_bytes(bytes);
+        std::fs::create_dir_all(&storage.blob_dir).unwrap();
+        let file_path = storage.blob_dir.join(&cid);
+        std::fs::write(&file_path, bytes).unwrap();
+        let url = "https://dead.example/a.jpg".to_owned();
+        let mut media_map = HashMap::new();
+        media_map.insert(
+            url.clone(),
+            LocalizedMedia {
+                url: url.clone(),
+                cid,
+                mime_type: "image/png".to_owned(),
+                size: bytes.len(),
+                file_path,
+                width: None,
+                height: None,
+                from_cache: false,
+            },
+        );
+        store.persist_localized_media(&media_map).unwrap();
+        assert!(
+            store.active_media_failures(&[url]).unwrap().is_empty(),
+            "successful localization must clear the negative-cache entry"
+        );
+
+        let removed = store.clear_media_failures(Some("ncut-xym")).unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            store
+                .list_media_failures(true, None, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn migrates_legacy_sync_runs_observability_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = test_storage(&dir);
+        {
+            let conn = Connection::open(&storage.db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sync_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_key TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL,
+                    posts_fetched INTEGER NOT NULL DEFAULT 0,
+                    posts_upserted INTEGER NOT NULL DEFAULT 0,
+                    comments_upserted INTEGER NOT NULL DEFAULT 0,
+                    media_downloaded INTEGER NOT NULL DEFAULT 0,
+                    media_cached INTEGER NOT NULL DEFAULT 0,
+                    bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    error TEXT
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(storage).unwrap();
+        let cfg = AppConfig::default();
+        store
+            .record_sync_success(
+                "ncut-xym",
+                &cfg.sources["ncut-xym"],
+                None,
+                "2026-01-01T00:00:00+00:00",
+                3,
+                &IngestStats::default(),
+                1,
+                2,
+                1,
+                4,
+                &["skipped invalid post id=9".to_owned()],
+                123,
+            )
+            .unwrap();
+        let runs = store.recent_runs(1).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].media_failed, 1);
+        assert_eq!(runs[0].media_cooldown, 4);
+        assert_eq!(runs[0].bytes_downloaded, 123);
+        assert_eq!(runs[0].warnings, vec!["skipped invalid post id=9"]);
     }
 
     #[test]

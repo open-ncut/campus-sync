@@ -72,12 +72,16 @@ enum Commands {
         /// 跳过图片与头像本地下载
         #[arg(long)]
         no_media: bool,
+
+        /// 忽略媒体失败负缓存，重新尝试此前失败的 URL
+        #[arg(long)]
+        retry_media_failures: bool,
     },
 
     /// 查看所有源的同步进度、落库数量与本地媒体统计
     Status {
         /// 显示最近 N 条同步运行记录
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 5)]
         history: usize,
 
         /// 以 JSON 格式输出
@@ -123,6 +127,33 @@ enum Commands {
         /// 只统计，不下载、不写库
         #[arg(long)]
         dry_run: bool,
+
+        /// 忽略媒体失败负缓存，重新尝试此前失败的 URL
+        #[arg(long)]
+        retry_media_failures: bool,
+
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 查看或清理媒体下载失败负缓存
+    MediaFailures {
+        /// 包含已过冷却期、等待重试的记录
+        #[arg(long)]
+        all: bool,
+
+        /// 只显示/清理指定源
+        #[arg(long)]
+        source: Option<String>,
+
+        /// 清空匹配的记录（下次同步会立即重新尝试）
+        #[arg(long)]
+        clear: bool,
+
+        /// 最多显示多少条
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
 
         /// 以 JSON 格式输出
         #[arg(long)]
@@ -261,6 +292,10 @@ struct SyncArgs {
     #[arg(long, default_value_t = 2)]
     concurrency: usize,
 
+    /// 忽略媒体失败负缓存，重新尝试此前失败的 URL
+    #[arg(long)]
+    retry_media_failures: bool,
+
     /// 以 JSON 格式输出同步报告
     #[arg(long)]
     json: bool,
@@ -305,6 +340,7 @@ async fn main() -> Result<()> {
         Commands::Daemon {
             incremental,
             no_media,
+            retry_media_failures,
         } => {
             let cfg = load_effective_config(
                 &config_path,
@@ -316,6 +352,7 @@ async fn main() -> Result<()> {
                 .run_daemon(SyncRunOptions {
                     incremental,
                     download_media: !no_media,
+                    retry_media_failures,
                     ..SyncRunOptions::default()
                 })
                 .await
@@ -394,14 +431,18 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::BackfillMedia { dry_run, json } => {
+        Commands::BackfillMedia {
+            dry_run,
+            retry_media_failures,
+            json,
+        } => {
             let cfg = load_effective_config(
                 &config_path,
                 db_override.as_deref(),
                 blob_override.as_deref(),
             )?;
             let engine = SyncEngine::new(cfg)?;
-            let report = engine.backfill_media(dry_run).await?;
+            let report = engine.backfill_media(dry_run, retry_media_failures).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else if dry_run {
@@ -413,11 +454,12 @@ async fn main() -> Result<()> {
                 );
             } else {
                 println!(
-                    "媒体回填完成：外链 {}，缓存命中 {}，下载 {}，失败 {}；帖子更新 {}，丢弃图片 {}；用户更新 {}，丢弃头像 {}，丢弃横幅 {}",
+                    "媒体回填完成：外链 {}，缓存命中 {}，下载 {}，失败 {}，冷却跳过 {}；帖子更新 {}，丢弃图片 {}；用户更新 {}，丢弃头像 {}，丢弃横幅 {}",
                     report.urls_found,
                     report.urls_cached,
                     report.urls_downloaded,
                     report.urls_failed,
+                    report.urls_cooldown,
                     report.posts_updated,
                     report.images_dropped,
                     report.users_updated,
@@ -432,6 +474,86 @@ async fn main() -> Result<()> {
                 bail!(
                     "media backfill completed with {} failed downloads",
                     report.urls_failed
+                );
+            }
+            if report.urls_cooldown > 0 {
+                bail!(
+                    "media backfill incomplete: {} URL(s) are cooling down; rerun with --retry-media-failures or clear `campus-sync media-failures --clear`",
+                    report.urls_cooldown
+                );
+            }
+            Ok(())
+        }
+        Commands::MediaFailures {
+            all,
+            source,
+            clear,
+            limit,
+            json,
+        } => {
+            let cfg = load_effective_config(
+                &config_path,
+                db_override.as_deref(),
+                blob_override.as_deref(),
+            )?;
+            let store = SqliteStore::open(cfg.storage)?;
+            if clear {
+                let removed = store.clear_media_failures(source.as_deref())?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "cleared": removed,
+                            "source": source,
+                        }))?
+                    );
+                } else {
+                    println!("已清理 {removed} 条媒体失败记录");
+                }
+                return Ok(());
+            }
+            let rows = store.list_media_failures(all, source.as_deref(), limit)?;
+            let summary = store.media_failure_summary()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "summary": summary,
+                        "failures": rows,
+                    }))?
+                );
+                return Ok(());
+            }
+            println!(
+                "媒体失败负缓存：活跃 {} / 总计 {}",
+                summary.active, summary.total
+            );
+            if rows.is_empty() {
+                println!("（没有匹配的记录）");
+                return Ok(());
+            }
+            println!(
+                "{:<13} {:<8} {:<6} {:<20} URL / ERROR",
+                "SOURCE", "RETRY_AFTER", "TRIES", "LAST_TRY"
+            );
+            println!("{}", "-".repeat(110));
+            for row in &rows {
+                println!(
+                    "{:<13} {:<8} {:<6} {:<20} {}",
+                    row.source_key.as_deref().unwrap_or("-"),
+                    row.retry_after.get(..19).unwrap_or(&row.retry_after),
+                    row.attempts,
+                    row.last_tried_at.get(..19).unwrap_or(&row.last_tried_at),
+                    row.url
+                );
+                println!(
+                    "  [{}] {}",
+                    if row.permanent {
+                        " PERMANENT "
+                    } else {
+                        " TRANSIENT "
+                    },
+                    row.error
                 );
             }
             Ok(())
@@ -756,6 +878,7 @@ async fn cmd_sync(cfg: AppConfig, args: SyncArgs) -> Result<()> {
         download_media: !args.no_media,
         dry_run: args.dry_run,
         concurrency: args.concurrency.max(1),
+        retry_media_failures: args.retry_media_failures,
     };
     let reports = engine.sync_many(targets, &opts).await?;
 
@@ -777,7 +900,7 @@ async fn cmd_sync(cfg: AppConfig, args: SyncArgs) -> Result<()> {
         } else {
             let tag = if r.dry_run { "DRY " } else { "OK  " };
             println!(
-                "[{tag}] {:<12} ({})  posts={}/{} comments={} media=+{} (cached={}, fail={}, {}) {}ms",
+                "[{tag}] {:<12} ({})  posts={}/{} comments={} media=+{} (cached={}, fail={}, cooldown={}, {}) {}ms",
                 r.source_key,
                 r.school_name,
                 r.posts_upserted,
@@ -786,9 +909,13 @@ async fn cmd_sync(cfg: AppConfig, args: SyncArgs) -> Result<()> {
                 r.media_downloaded,
                 r.media_cached,
                 r.media_failed,
+                r.media_cooldown_skipped,
                 format_bytes(r.bytes_downloaded),
                 r.elapsed_ms,
             );
+            for warning in &r.warnings {
+                println!("       [WARN] {}: {warning}", r.source_key);
+            }
         }
     }
     if has_err {
@@ -801,6 +928,7 @@ fn cmd_status(cfg: &AppConfig, history: usize, json: bool) -> Result<()> {
     let store = SqliteStore::open(cfg.storage.clone())?;
     let rows = store.list_status(cfg)?;
     let media = store.media_summary()?;
+    let media_failures = store.media_failure_summary()?;
     let runs = if history > 0 {
         store.recent_runs(history)?
     } else {
@@ -814,6 +942,7 @@ fn cmd_status(cfg: &AppConfig, history: usize, json: bool) -> Result<()> {
                 "db_path": cfg.storage.db_path,
                 "blob_dir": cfg.storage.blob_dir,
                 "media": media,
+                "media_failures": media_failures,
                 "sources": rows,
                 "recent_runs": runs,
             }))?
@@ -829,12 +958,16 @@ fn cmd_status(cfg: &AppConfig, history: usize, json: bool) -> Result<()> {
         media.cached_urls,
         format_bytes(media.total_bytes.max(0) as u64)
     );
+    println!(
+        "Media: {} active failure(s) / {} tracked URL(s)",
+        media_failures.active, media_failures.total
+    );
     println!();
     println!(
-        "{:<13} {:<5} {:>3} {:<4} {:>6} {:<20} SCHOOL / ERROR",
-        "SOURCE", "DRV", "ID", "ON", "POSTS", "LAST_SYNCED"
+        "{:<13} {:<5} {:>3} {:<4} {:>6} {:>5} {:<20} SCHOOL / ERROR",
+        "SOURCE", "DRV", "ID", "ON", "POSTS", "MFAIL", "LAST_SYNCED"
     );
-    println!("{}", "-".repeat(86));
+    println!("{}", "-".repeat(92));
     for r in &rows {
         let synced = r
             .last_synced_at
@@ -845,12 +978,13 @@ fn cmd_status(cfg: &AppConfig, history: usize, json: bool) -> Result<()> {
             None => r.school_name.clone(),
         };
         println!(
-            "{:<13} {:<5} {:>3} {:<4} {:>6} {:<20} {}",
+            "{:<13} {:<5} {:>3} {:<4} {:>6} {:>5} {:<20} {}",
             r.source_key,
             r.driver,
             r.school_id,
             if r.enabled { "yes" } else { "no" },
             r.posts_synced,
+            r.media_failures,
             synced,
             tail
         );
@@ -860,7 +994,7 @@ fn cmd_status(cfg: &AppConfig, history: usize, json: bool) -> Result<()> {
         println!("\n最近 {} 次运行记录：", runs.len());
         for run in &runs {
             println!(
-                "  #{} [{}] {:<12} posts={}/{} comments={} media=+{}({}) {}",
+                "  #{} [{}] {:<12} posts={}/{} comments={} media=+{}(cached={}, fail={}, cooldown={}, {}) warns={} {}",
                 run.id,
                 run.status,
                 run.source_key,
@@ -868,9 +1002,16 @@ fn cmd_status(cfg: &AppConfig, history: usize, json: bool) -> Result<()> {
                 run.posts_fetched,
                 run.comments_upserted,
                 run.media_downloaded,
+                run.media_cached,
+                run.media_failed,
+                run.media_cooldown,
                 format_bytes(run.bytes_downloaded.max(0) as u64),
+                run.warnings.len(),
                 run.finished_at.get(..19).unwrap_or(&run.finished_at),
             );
+            for warning in &run.warnings {
+                println!("       [WARN] {warning}");
+            }
         }
     }
     Ok(())

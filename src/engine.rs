@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, SourceConfig};
 use crate::driver::{FetchOptions, UnifiedPost, driver_for};
-use crate::media::{MediaBatchStats, MediaLocalizer};
+use crate::media::{LocalizedMedia, MediaBatchStats, MediaLocalizer};
 use crate::rate_limit::DriverRateLimiter;
 use crate::store::{BackfillReport, IngestStats, SqliteStore};
 use anyhow::Result;
@@ -21,6 +21,8 @@ pub struct SyncRunOptions {
     pub download_media: bool,
     pub dry_run: bool,
     pub concurrency: usize,
+    /// Ignore the media negative cache and retry URLs that are still cooling down.
+    pub retry_media_failures: bool,
 }
 
 impl Default for SyncRunOptions {
@@ -32,6 +34,7 @@ impl Default for SyncRunOptions {
             download_media: true,
             dry_run: false,
             concurrency: 2,
+            retry_media_failures: false,
         }
     }
 }
@@ -49,6 +52,8 @@ pub struct SourceSyncReport {
     pub media_downloaded: usize,
     pub media_cached: usize,
     pub media_failed: usize,
+    /// URLs not attempted because a previous failure is still cooling down.
+    pub media_cooldown_skipped: usize,
     pub bytes_downloaded: u64,
     pub warnings: Vec<String>,
     pub elapsed_ms: u128,
@@ -120,8 +125,8 @@ impl SyncEngine {
                 .collect();
             if !logo_urls.is_empty() {
                 let cached = self.store.lookup_media_cache(&logo_urls)?;
-                let (localized, _stats) = self.media.localize_batch(&logo_urls, &cached).await;
-                self.store.persist_localized_media(&localized)?;
+                let (localized, _stats) =
+                    self.localize_media(None, &logo_urls, &cached, false).await;
                 for (key, src) in &self.cfg.sources {
                     if let Some(url) = src.logo_url.as_deref()
                         && let Some(item) = localized.get(url.trim())
@@ -135,10 +140,71 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Localize `urls` while honoring and updating the media negative cache.
+    ///
+    /// - URLs inside an active cooldown window are skipped unless `ignore_cooldown` is set.
+    /// - Successful downloads clear their negative-cache rows.
+    /// - Failed downloads are recorded with a retry deadline and full error text.
+    async fn localize_media(
+        &self,
+        source_key: Option<&str>,
+        urls: &[String],
+        cached: &HashMap<String, LocalizedMedia>,
+        ignore_cooldown: bool,
+    ) -> (HashMap<String, LocalizedMedia>, MediaBatchStats) {
+        let mut unique = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for url in urls {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_owned()) {
+                unique.push(trimmed.to_owned());
+            }
+        }
+
+        let mut cooldown_skipped = 0usize;
+        if !ignore_cooldown {
+            match self.store.active_media_failures(&unique) {
+                Ok(active) if !active.is_empty() => {
+                    let before = unique.len();
+                    // Never skip a URL that already resolves to a local blob; only skip URLs
+                    // that would require an actual network request.
+                    unique.retain(|url| {
+                        cached.get(url).is_some_and(|hit| hit.file_path.exists())
+                            || !active.contains_key(url)
+                    });
+                    cooldown_skipped = before - unique.len();
+                }
+                Ok(_) => {}
+                Err(err) => warn!("Failed to read media failure cache: {err:#}"),
+            }
+        }
+
+        let (localized, mut stats) = self.media.localize_batch(&unique, cached).await;
+        stats.cooldown_skipped = cooldown_skipped;
+        if let Err(err) = self.store.persist_localized_media(&localized) {
+            warn!("Failed to persist media metadata: {err:#}");
+        }
+        if !stats.failures.is_empty()
+            && let Err(err) = self
+                .store
+                .record_media_failures(source_key, &stats.failures)
+        {
+            warn!("Failed to record media failures: {err:#}");
+        }
+        (localized, stats)
+    }
+
     /// One-time migration for databases populated before media localization became
     /// mandatory. Downloads legacy external URLs, rewrites every media reference to
     /// a local blob, and drops anything that cannot be localized.
-    pub async fn backfill_media(&self, dry_run: bool) -> Result<BackfillReport> {
+    pub async fn backfill_media(
+        &self,
+        dry_run: bool,
+        retry_media_failures: bool,
+    ) -> Result<BackfillReport> {
         if !dry_run {
             self.sync_source_registry(true, false).await?;
         }
@@ -165,13 +231,13 @@ impl SyncEngine {
             .collect();
         let mut media_map = cached;
         if !missing.is_empty() {
-            let (localized, stats) = self.media.localize_batch(&missing, &media_map).await;
+            let (localized, stats) = self
+                .localize_media(None, &missing, &media_map, retry_media_failures)
+                .await;
             report.urls_downloaded = stats.downloaded;
             report.urls_failed = stats.failed;
-            report.failures = stats.failed_urls;
-            if let Err(err) = self.store.persist_localized_media(&localized) {
-                warn!("Failed to persist backfilled media metadata: {err:#}");
-            }
+            report.urls_cooldown = stats.cooldown_skipped;
+            report.failures = stats.failures.into_iter().map(|f| f.url).collect();
             media_map.extend(localized);
         }
 
@@ -266,11 +332,8 @@ impl SyncEngine {
         let (media_map, media_stats) = if !opts.dry_run && !urls.is_empty() {
             let cached = self.store.lookup_media_cache(&urls).unwrap_or_default();
             if opts.download_media {
-                let (localized, stats) = self.media.localize_batch(&urls, &cached).await;
-                if let Err(err) = self.store.persist_localized_media(&localized) {
-                    warn!("Failed to persist media metadata for {source_key}: {err:#}");
-                }
-                (localized, stats)
+                self.localize_media(Some(source_key), &urls, &cached, opts.retry_media_failures)
+                    .await
             } else {
                 // Preserve already-localized blob CIDs from media_cache even when --no-media is passed.
                 let stats = MediaBatchStats {
@@ -297,6 +360,7 @@ impl SyncEngine {
                 media_downloaded: urls.len(),
                 media_cached: 0,
                 media_failed: 0,
+                media_cooldown_skipped: 0,
                 bytes_downloaded: 0,
                 warnings: batch.warnings,
                 elapsed_ms: started.elapsed().as_millis(),
@@ -329,6 +393,9 @@ impl SyncEngine {
             &ingest,
             media_stats.downloaded,
             media_stats.cache_hits,
+            media_stats.failed,
+            media_stats.cooldown_skipped,
+            &batch.warnings,
             media_stats.bytes_downloaded,
         ) {
             warn!("Failed to record sync_state for {source_key}: {err:#}");
@@ -346,6 +413,7 @@ impl SyncEngine {
             media_downloaded: media_stats.downloaded,
             media_cached: media_stats.cache_hits,
             media_failed: media_stats.failed,
+            media_cooldown_skipped: media_stats.cooldown_skipped,
             bytes_downloaded: media_stats.bytes_downloaded,
             warnings: batch.warnings,
             elapsed_ms: started.elapsed().as_millis(),
@@ -383,6 +451,7 @@ impl SyncEngine {
     }
 
     /// Run rclone-like continuous daemon loop with per-source intervals and graceful Ctrl+C shutdown.
+    #[allow(clippy::too_many_lines)]
     pub async fn run_daemon(&self, opts: SyncRunOptions) -> Result<()> {
         self.sync_source_registry(opts.download_media, false)
             .await?;
@@ -443,16 +512,21 @@ impl SyncEngine {
                         );
                     } else {
                         info!(
-                            "[{}] synced: posts={}/{}, comments={}, media=+{} (cached={}, bytes={}), {}ms",
+                            "[{}] synced: posts={}/{}, comments={}, media=+{} (cached={}, failed={}, cooldown={}, bytes={}), {}ms",
                             report.source_key,
                             report.posts_upserted,
                             report.posts_fetched,
                             report.comments_upserted,
                             report.media_downloaded,
                             report.media_cached,
+                            report.media_failed,
+                            report.media_cooldown_skipped,
                             report.bytes_downloaded,
                             report.elapsed_ms,
                         );
+                        for warning in &report.warnings {
+                            warn!("[{}] {warning}", report.source_key);
+                        }
                     }
 
                     tokio::select! {
@@ -533,6 +607,7 @@ fn error_report(
         media_downloaded: 0,
         media_cached: 0,
         media_failed: 0,
+        media_cooldown_skipped: 0,
         bytes_downloaded: 0,
         warnings: vec![],
         elapsed_ms: started.elapsed().as_millis(),

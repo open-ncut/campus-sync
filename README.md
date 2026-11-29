@@ -1,5 +1,7 @@
 # campus-sync
 
+[![CI](https://github.com/open-ncut/campus-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/open-ncut/campus-sync/actions/workflows/ci.yml)
+
 rclone 风格的多校校园动态同步与媒体本地化持久化工具（Rust）。
 
 支持通过声明式 `sources.toml` 管理多平台（哆啦校圈 `dlxy`、校园喵 `xym`）与多高校动态源，将帖子、评论与附件图片/头像内容寻址（CIDv1）持久化写入 `open-campus` 共享 SQLite WAL 数据库与本地 `blobs/` 目录，并自动向 `open-campus` 注册可选 ATProto Feed。

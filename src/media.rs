@@ -20,13 +20,37 @@ pub struct LocalizedMedia {
     pub from_cache: bool,
 }
 
+/// Cooldown for failures that will not recover without upstream changes:
+/// 4xx responses (except 408/429), certificate mismatches, malformed URLs.
+pub const PERMANENT_MEDIA_FAILURE_COOLDOWN_SECS: i64 = 24 * 60 * 60;
+/// Cooldown for transient failures: timeouts, 5xx, 429, connection resets.
+pub const TRANSIENT_MEDIA_FAILURE_COOLDOWN_SECS: i64 = 60 * 60;
+
+#[derive(Debug, Clone)]
+pub struct MediaFailure {
+    pub url: String,
+    pub error: String,
+    /// `true` for failures that are unlikely to heal soon (4xx, TLS certificate mismatch).
+    pub permanent: bool,
+    pub cooldown_secs: i64,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct MediaBatchStats {
     pub downloaded: usize,
     pub cache_hits: usize,
     pub failed: usize,
+    /// URLs skipped because they are inside an active negative-cache window.
+    pub cooldown_skipped: usize,
     pub bytes_downloaded: u64,
-    pub failed_urls: Vec<String>,
+    pub failures: Vec<MediaFailure>,
+}
+
+#[derive(Debug)]
+pub struct DownloadError {
+    pub error: anyhow::Error,
+    /// Whether a later sync attempt might succeed without upstream changes.
+    pub retryable: bool,
 }
 
 #[derive(Clone)]
@@ -60,12 +84,20 @@ impl MediaLocalizer {
     }
 
     /// Download a single URL (with transient retry) and store it content-addressed in `blob_dir`.
-    pub async fn download_one(&self, url: &str) -> Result<LocalizedMedia> {
+    pub async fn download_one(
+        &self,
+        url: &str,
+    ) -> std::result::Result<LocalizedMedia, DownloadError> {
         let normalized = normalize_media_url(url);
-        let parsed =
-            reqwest::Url::parse(&normalized).with_context(|| format!("invalid URL: {url}"))?;
+        let parsed = reqwest::Url::parse(&normalized).map_err(|e| DownloadError {
+            error: anyhow::Error::new(e).context(format!("invalid URL: {url}")),
+            retryable: false,
+        })?;
         if !matches!(parsed.scheme(), "http" | "https") {
-            bail!("unsupported media URL scheme: {}", parsed.scheme());
+            return Err(DownloadError {
+                error: anyhow::anyhow!("unsupported media URL scheme: {}", parsed.scheme()),
+                retryable: false,
+            });
         }
 
         #[cfg(not(test))]
@@ -85,10 +117,18 @@ impl MediaLocalizer {
                 Err((err, retryable)) if retryable && attempt + 1 < max_attempts => {
                     last_err = Some(err);
                 }
-                Err((err, _)) => return Err(err),
+                Err((err, retryable)) => {
+                    return Err(DownloadError {
+                        error: err,
+                        retryable,
+                    });
+                }
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("media download failed for {url}")))
+        Err(DownloadError {
+            error: last_err.unwrap_or_else(|| anyhow::anyhow!("media download failed for {url}")),
+            retryable: true,
+        })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -102,9 +142,10 @@ impl MediaLocalizer {
         let mut redirects = 0usize;
         let resp = loop {
             let (host, port) = media_target(&current, allow_loopback).map_err(|e| (e, false))?;
+            // DNS failures are often transient; let the negative cache retry them sooner.
             let addrs = resolve_public_addrs(&host, port, allow_loopback)
                 .await
-                .map_err(|e| (e, false))?;
+                .map_err(|e| (e, true))?;
             let client = Client::builder()
                 .resolve_to_addrs(&host, &addrs)
                 .redirect(reqwest::redirect::Policy::none())
@@ -124,7 +165,10 @@ impl MediaLocalizer {
                 .send()
                 .await
                 .map_err(|e| {
-                    let retryable = e.is_timeout() || e.is_connect() || e.is_request();
+                    // A certificate mismatch will not heal on its own; everything else that
+                    // looks like a connection problem may be transient.
+                    let retryable = (e.is_timeout() || e.is_connect() || e.is_request())
+                        && !is_certificate_error(&e);
                     (
                         anyhow::Error::new(e)
                             .context(format!("HTTP GET failed for {original_url}")),
@@ -164,7 +208,8 @@ impl MediaLocalizer {
 
         let status = resp.status();
         if !status.is_success() {
-            let retryable = status.as_u16() == 429 || status.is_server_error();
+            let retryable =
+                status.as_u16() == 408 || status.as_u16() == 429 || status.is_server_error();
             return Err((
                 anyhow::anyhow!("media HTTP status {status} for {original_url}"),
                 retryable,
@@ -325,7 +370,13 @@ impl MediaLocalizer {
             let localizer = self.clone();
             handles.push(tokio::spawn(async move {
                 let Ok(_guard) = permit.acquire_owned().await else {
-                    return (url, Err(anyhow::anyhow!("media semaphore closed")));
+                    return (
+                        url,
+                        Err(DownloadError {
+                            error: anyhow::anyhow!("media semaphore closed"),
+                            retryable: true,
+                        }),
+                    );
                 };
                 let res = localizer.download_one(&url).await;
                 (url, res)
@@ -339,10 +390,22 @@ impl MediaLocalizer {
                     stats.bytes_downloaded += media.size as u64;
                     results.insert(url, media);
                 }
-                Ok((url, Err(err))) => {
+                Ok((url, Err(failure))) => {
                     stats.failed += 1;
-                    stats.failed_urls.push(url.clone());
-                    tracing::warn!("Media download failed for {url}: {err}");
+                    // `{:#}` keeps the full anyhow context chain (TLS/DNS/status), which is
+                    // essential for diagnosing permanently broken upstream media.
+                    let message = format!("{:#}", failure.error);
+                    tracing::warn!("Media download failed for {url}: {message}");
+                    stats.failures.push(MediaFailure {
+                        url,
+                        error: message,
+                        permanent: !failure.retryable,
+                        cooldown_secs: if failure.retryable {
+                            TRANSIENT_MEDIA_FAILURE_COOLDOWN_SECS
+                        } else {
+                            PERMANENT_MEDIA_FAILURE_COOLDOWN_SECS
+                        },
+                    });
                 }
                 Err(join_err) => {
                     stats.failed += 1;
@@ -353,6 +416,19 @@ impl MediaLocalizer {
 
         (results, stats)
     }
+}
+
+/// Walk the error source chain looking for a TLS/SSL certificate failure.
+fn is_certificate_error(err: &reqwest::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(current) = source {
+        let text = current.to_string().to_ascii_lowercase();
+        if text.contains("certificate") {
+            return true;
+        }
+        source = current.source();
+    }
+    false
 }
 
 fn normalize_media_url(url: &str) -> String {
@@ -673,5 +749,41 @@ mod tests {
         assert_eq!(item.height, Some(3));
         assert!(item.file_path.exists());
         assert_eq!(std::fs::read(&item.file_path).unwrap(), SAMPLE_PNG);
+    }
+
+    #[tokio::test]
+    async fn classifies_4xx_as_permanent_media_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let localizer = MediaLocalizer::new(dir.path().to_path_buf(), MediaConfig::default())
+            .unwrap()
+            .with_loopback_allowed();
+        let url = format!("http://{addr}/missing.jpg");
+        let (map, stats) = localizer
+            .localize_batch(std::slice::from_ref(&url), &HashMap::new())
+            .await;
+        server.await.unwrap();
+
+        assert!(map.is_empty());
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.failures.len(), 1);
+        let failure = &stats.failures[0];
+        assert_eq!(failure.url, url);
+        assert!(failure.permanent);
+        assert_eq!(failure.cooldown_secs, PERMANENT_MEDIA_FAILURE_COOLDOWN_SECS);
+        assert!(failure.error.contains("404"));
     }
 }
