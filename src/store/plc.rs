@@ -110,6 +110,15 @@ pub fn create_plc_identity(
     storage: &StorageConfig,
     handle: &str,
 ) -> Result<PlcCreated, String> {
+    create_plc_identity_at(conn, storage, handle, &Utc::now().to_rfc3339())
+}
+
+pub(crate) fn create_plc_identity_at(
+    conn: &Connection,
+    storage: &StorageConfig,
+    handle: &str,
+    now: &str,
+) -> Result<PlcCreated, String> {
     let rng = SystemRandom::new();
     let (signing_pkcs8, signing_did_key) = generate_p256_keypair(&rng)?;
     let (rotation_pkcs8, rotation_did_key) = generate_p256_keypair(&rng)?;
@@ -149,7 +158,6 @@ pub fn create_plc_identity(
 
     let op_json = String::from_utf8(signed_bytes)
         .map_err(|e| format!("Invalid UTF-8 in PLC genesis op: {e}"))?;
-    let now = Utc::now().to_rfc3339();
     conn.execute(
         "INSERT INTO plc_operations (did, cid, prev_cid, operation_json, nullified, created_at)
          VALUES (?1, ?2, NULL, ?3, 0, ?4)",

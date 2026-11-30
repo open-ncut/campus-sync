@@ -38,9 +38,11 @@ pub struct DigestPost {
 }
 
 // The coarse date lets SQLite seek the timestamp index across legacy timezone offsets.
-const DIGEST_WINDOW: &str = "p.created_at >= coalesce(date(julianday(?1) - ?2 / 24.0 - 1), '')
-     AND julianday(p.created_at) BETWEEN julianday(?1) - ?2 / 24.0 AND julianday(?1)
-     AND (?3 IS NULL OR p.source_key = ?3 OR (p.source_key IS NULL AND EXISTS (
+pub(super) const DIGEST_TIME: &str =
+    "p.created_at >= coalesce(date(julianday(?1) - ?2 / 24.0 - 1), '')
+     AND julianday(p.created_at) BETWEEN julianday(?1) - ?2 / 24.0 AND julianday(?1)";
+pub(super) const DIGEST_SOURCE: &str =
+    "(?3 IS NULL OR p.source_key = ?3 OR (p.source_key IS NULL AND EXISTS (
          SELECT 1 FROM sync_sources s WHERE s.source_key = ?3
            AND s.driver = p.source AND s.school_id = p.school_id)))";
 
@@ -116,7 +118,7 @@ impl SqliteStore {
                 &format!(
                     "SELECT count(*) FILTER (WHERE p.reply_parent_uri IS NULL),
                         count(*) FILTER (WHERE p.reply_parent_uri IS NOT NULL)
-                 FROM posts p WHERE {DIGEST_WINDOW}"
+                 FROM posts p WHERE {DIGEST_TIME} AND {DIGEST_SOURCE}"
                 ),
                 params![end, hours, source_key],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -127,7 +129,7 @@ impl SqliteStore {
                         p.external_like_count + (SELECT count(*) FROM likes WHERE post_uri = p.uri)
                         + 2 * (SELECT count(*) FROM reposts WHERE post_uri = p.uri)
                         + 2 * (SELECT count(*) FROM posts WHERE reply_parent_uri = p.uri) AS score
-                 FROM posts p WHERE p.reply_parent_uri IS NULL AND {DIGEST_WINDOW}
+                 FROM posts p WHERE p.reply_parent_uri IS NULL AND {DIGEST_TIME} AND {DIGEST_SOURCE}
                  ORDER BY score DESC, p.created_at DESC, p.uri DESC LIMIT ?4"
                 ))?
                 .query_map(params![end, hours, source_key, limit], |row| {

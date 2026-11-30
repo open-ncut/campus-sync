@@ -2,18 +2,21 @@ mod ingest;
 mod maintenance;
 mod media;
 mod ops;
+pub mod replay;
 mod schema;
 #[cfg(test)]
 mod tests;
+mod timeline;
 mod types;
 
 pub use ops::{DigestPost, DigestReport, HealthReport, SourceHealth};
+pub use timeline::{EventRules, MatchEvidence, TimelineReport};
 pub use types::*;
 
 use self::schema::{SHARED_SCHEMA_SQL, ensure_migrations};
 use crate::config::StorageConfig;
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -35,8 +38,17 @@ impl SqliteStore {
         Self::init_conn(conn, storage)
     }
 
-    #[cfg(test)]
-    pub fn open_in_memory(storage: StorageConfig) -> Result<Self> {
+    pub fn open_read_only(storage: StorageConfig) -> Result<Self> {
+        let conn = Connection::open_with_flags(&storage.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("failed to open SQLite DB {}", storage.db_path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            storage,
+        })
+    }
+
+    pub(super) fn open_in_memory(storage: StorageConfig) -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         Self::init_conn(conn, storage)
     }

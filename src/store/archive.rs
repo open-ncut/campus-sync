@@ -2,7 +2,7 @@ use crate::store::sqlite::SqliteStore;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportedPost {
@@ -35,6 +35,20 @@ pub struct ExportedComment {
     pub images: serde_json::Value,
     pub external_like_count: i64,
     pub created_at: String,
+}
+
+pub(crate) struct ExportedBlob {
+    pub mime_type: String,
+    pub size: u64,
+    pub path: PathBuf,
+}
+
+pub(crate) fn image_cids(images: &serde_json::Value) -> impl Iterator<Item = &str> {
+    images
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|image| image.get("cid")?.as_str())
 }
 
 /// Export persisted root posts (with their reply trees) to a JSONL file.

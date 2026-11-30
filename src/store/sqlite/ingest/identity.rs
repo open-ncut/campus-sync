@@ -1,7 +1,6 @@
 use super::{LABEL_ANON_MIRROR, emit_label, is_external_item_suppressed, mirror_label};
 use crate::config::StorageConfig;
-use crate::store::plc::create_plc_identity;
-use chrono::Utc;
+use crate::store::plc::create_plc_identity_at;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -21,9 +20,9 @@ pub(super) fn resolve_external_actor(
     display_name: &str,
     resolved_avatar: Option<&str>,
     event_created_at: &str,
+    now: &str,
 ) -> ActorOutcome {
     type ExtRow = (String, Option<String>, String, String, Option<String>);
-    let now = Utc::now().to_rfc3339();
 
     if is_anonymous || author_id.is_none() {
         let scope_key = format!("{platform}:{root_post_id}:{display_name}");
@@ -44,7 +43,7 @@ pub(super) fn resolve_external_actor(
         let digest = Sha256::digest(scope_key.as_bytes());
         let short = hex::encode(&digest[..6]);
         let handle = format!("anon-{short}.{platform}.{}", storage.domain);
-        let Ok(plc) = create_plc_identity(conn, storage, &handle) else {
+        let Ok(plc) = create_plc_identity_at(conn, storage, &handle, now) else {
             return ActorOutcome::Skip;
         };
 
@@ -80,7 +79,7 @@ pub(super) fn resolve_external_actor(
              VALUES (?1, ?2, ?3)",
             params![scope_key, plc.did, now],
         );
-        emit_label(conn, storage, &plc.did, None, LABEL_ANON_MIRROR);
+        emit_label(conn, storage, &plc.did, None, LABEL_ANON_MIRROR, now);
         return ActorOutcome::Actor {
             did: plc.did,
             is_claimed_owner: false,
@@ -189,7 +188,7 @@ pub(super) fn resolve_external_actor(
     }
 
     let handle = format!("u{uid}.{platform}.{}", storage.domain);
-    let Ok(plc) = create_plc_identity(conn, storage, &handle) else {
+    let Ok(plc) = create_plc_identity_at(conn, storage, &handle, now) else {
         return ActorOutcome::Skip;
     };
     let bio = match platform {
@@ -234,7 +233,7 @@ pub(super) fn resolve_external_actor(
             event_created_at,
         ],
     );
-    emit_label(conn, storage, &plc.did, None, mirror_label(platform));
+    emit_label(conn, storage, &plc.did, None, mirror_label(platform), now);
 
     ActorOutcome::Actor {
         did: plc.did,

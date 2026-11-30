@@ -1,9 +1,9 @@
+mod archive;
 mod backfill;
 
 use super::media::resolve_existing_blob_path;
 use super::{BlobVerifyReport, PruneReport, SourceStatusRow, SqliteStore, SyncRunRow};
 use crate::config::AppConfig;
-use crate::store::archive::{ExportedComment, ExportedPost};
 use crate::store::cid::cid_from_bytes;
 use anyhow::Result;
 use chrono::{Duration, Utc};
@@ -204,81 +204,6 @@ impl SqliteStore {
                 deleted_posts: deleted,
                 dry_run,
             })
-        })
-    }
-
-    pub fn collect_export_posts(&self, source_key: Option<&str>) -> Result<Vec<ExportedPost>> {
-        self.with_conn(|conn| {
-            let mut root_stmt = conn.prepare(
-                "SELECT p.uri, p.cid, p.source, p.source_key, p.school_id, p.external_id,
-                        p.author_did, u.handle, u.display_name, p.text, p.images_json,
-                        p.external_like_count, p.created_at
-                 FROM posts p
-                 JOIN users u ON u.did = p.author_did
-                 WHERE p.reply_parent_uri IS NULL
-                   AND (?1 IS NULL OR p.source_key = ?1)
-                 ORDER BY p.created_at DESC",
-            )?;
-            let mut comment_stmt = conn.prepare(
-                "SELECT p.uri, p.cid, p.external_id, p.author_did, u.handle, u.display_name,
-                        p.reply_parent_uri, p.text, p.images_json, p.external_like_count, p.created_at
-                 FROM posts p
-                 JOIN users u ON u.did = p.author_did
-                 WHERE p.reply_root_uri = ?1
-                 ORDER BY p.created_at ASC",
-            )?;
-
-            let roots: Vec<ExportedPost> = root_stmt
-                .query_map(params![source_key], |r| {
-                    let images_raw: String = r.get(10)?;
-                    let images = serde_json::from_str(&images_raw).unwrap_or_else(|_| serde_json::json!([]));
-                    Ok(ExportedPost {
-                        uri: r.get(0)?,
-                        cid: r.get(1)?,
-                        source: r.get(2)?,
-                        source_key: r.get(3)?,
-                        school_id: r.get(4)?,
-                        external_id: r.get(5)?,
-                        author_did: r.get(6)?,
-                        author_handle: r.get(7)?,
-                        author_display_name: r.get(8)?,
-                        text: r.get(9)?,
-                        images,
-                        external_like_count: r.get(11)?,
-                        created_at: r.get(12)?,
-                        comments: Vec::new(),
-                    })
-                })?
-                .filter_map(std::result::Result::ok)
-                .collect();
-
-            let mut out = Vec::with_capacity(roots.len());
-            for mut post in roots {
-                let comments: Vec<ExportedComment> = comment_stmt
-                    .query_map(params![post.uri], |r| {
-                        let images_raw: String = r.get(8)?;
-                        let images =
-                            serde_json::from_str(&images_raw).unwrap_or_else(|_| serde_json::json!([]));
-                        Ok(ExportedComment {
-                            uri: r.get(0)?,
-                            cid: r.get(1)?,
-                            external_id: r.get(2)?,
-                            author_did: r.get(3)?,
-                            author_handle: r.get(4)?,
-                            author_display_name: r.get(5)?,
-                            reply_parent_uri: r.get(6)?,
-                            text: r.get(7)?,
-                            images,
-                            external_like_count: r.get(9)?,
-                            created_at: r.get(10)?,
-                        })
-                    })?
-                    .filter_map(std::result::Result::ok)
-                    .collect();
-                post.comments = comments;
-                out.push(post);
-            }
-            Ok(out)
         })
     }
 }

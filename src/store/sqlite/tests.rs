@@ -470,7 +470,7 @@ fn challenge_comment_records_verification_proof() {
                     now.to_rfc3339()
                 ],
             )?;
-            record_challenge_verification(conn, "xym", &comment)?;
+            record_challenge_verification(conn, "xym", &comment, &now.to_rfc3339())?;
             Ok(())
         })
         .unwrap();

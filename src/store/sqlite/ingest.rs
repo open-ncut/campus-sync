@@ -4,12 +4,12 @@ mod sources;
 use self::identity::{ActorOutcome, resolve_external_actor};
 use super::media::{build_stored_images, resolve_avatar_url};
 use super::{IngestStats, SqliteStore};
-use crate::config::{SourceConfig, StorageConfig};
+use crate::config::{DriverKind, SourceConfig, StorageConfig};
 use crate::driver::{UnifiedComment, UnifiedPost};
 use crate::media::LocalizedMedia;
 use crate::store::cid::cid_from_bytes;
 use anyhow::Result;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashMap;
 
@@ -20,7 +20,6 @@ const LABEL_SYNCED_DLXY: &str = "synced-dlxy";
 const LABEL_SYNCED_XYM: &str = "synced-xym";
 
 impl SqliteStore {
-    #[allow(clippy::too_many_lines)]
     pub fn ingest_posts(
         &self,
         source_key: &str,
@@ -28,12 +27,34 @@ impl SqliteStore {
         posts: &[UnifiedPost],
         media_map: &HashMap<String, LocalizedMedia>,
     ) -> Result<IngestStats> {
-        let platform = source_cfg.driver.as_str();
-        let school_id = source_cfg.school_id as i64;
+        self.ingest_posts_with_clock(
+            source_key,
+            source_cfg.driver,
+            source_cfg.school_id,
+            posts,
+            media_map,
+            Utc::now,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn ingest_posts_with_clock(
+        &self,
+        source_key: &str,
+        driver: DriverKind,
+        school_id: u64,
+        posts: &[UnifiedPost],
+        media_map: &HashMap<String, LocalizedMedia>,
+        clock: impl Fn() -> DateTime<Utc>,
+    ) -> Result<IngestStats> {
+        let platform = driver.as_str();
+        let school_id = school_id as i64;
         let storage = self.storage.clone();
 
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = clock().to_rfc3339();
+            let now = now.as_str();
             let mut stats = IngestStats::default();
 
             for post in posts {
@@ -55,6 +76,7 @@ impl SqliteStore {
                     &post.author,
                     resolved_avatar.as_deref(),
                     &created_at,
+                    now,
                 ) {
                     ActorOutcome::Skip => continue,
                     ActorOutcome::Actor {
@@ -105,7 +127,7 @@ impl SqliteStore {
                         if author_is_claimed
                             && let Some(lbl) = synced_post_label(platform)
                         {
-                            emit_label(&tx, &storage, &canonical.0, Some(&canonical.1), lbl);
+                            emit_label(&tx, &storage, &canonical.0, Some(&canonical.1), lbl, now);
                         }
                         canonical
                     }
@@ -118,7 +140,12 @@ impl SqliteStore {
                 let mut comment_refs: HashMap<String, (String, String)> = HashMap::new();
                 for comment in &post.comments {
                     if is_challenge_comment(&comment.content) {
-                        record_challenge_verification(&tx, platform, comment)?;
+                        record_challenge_verification(
+                            &tx,
+                            platform,
+                            comment,
+                            &clock().to_rfc3339(),
+                        )?;
                         continue;
                     }
                     let c_ext_id = format!("{platform}:comment:{}", comment.id);
@@ -138,6 +165,7 @@ impl SqliteStore {
                         &comment.author,
                         c_avatar.as_deref(),
                         &c_created_at,
+                        now,
                     ) {
                         ActorOutcome::Skip => continue,
                         ActorOutcome::Actor {
@@ -218,7 +246,7 @@ impl SqliteStore {
                         if c_author_is_claimed
                             && let Some(lbl) = synced_post_label(platform)
                         {
-                            emit_label(&tx, &storage, &canonical_c.0, Some(&canonical_c.1), lbl);
+                            emit_label(&tx, &storage, &canonical_c.0, Some(&canonical_c.1), lbl, now);
                         }
                         comment_refs.insert(comment.id.clone(), canonical_c);
                     }
@@ -292,6 +320,7 @@ pub(super) fn record_challenge_verification(
     conn: &Connection,
     platform: &str,
     comment: &UnifiedComment,
+    now: &str,
 ) -> Result<()> {
     if comment.is_anonymous {
         return Ok(());
@@ -300,7 +329,6 @@ pub(super) fn record_challenge_verification(
         return Ok(());
     };
     let uid = uid.to_string();
-    let now = Utc::now().to_rfc3339();
     let mut stmt = conn.prepare(
         "SELECT id, challenge_code, created_at FROM claim_challenges
          WHERE platform = ?1 AND external_uid = ?2 AND status = 'pending'
@@ -381,7 +409,14 @@ fn synced_post_label(platform: &str) -> Option<&'static str> {
     }
 }
 
-fn emit_label(conn: &Connection, storage: &StorageConfig, uri: &str, cid: Option<&str>, val: &str) {
+fn emit_label(
+    conn: &Connection,
+    storage: &StorageConfig,
+    uri: &str,
+    cid: Option<&str>,
+    val: &str,
+    now: &str,
+) {
     let src = storage.labeler_did();
     let already_active: bool = conn
         .query_row(
@@ -393,7 +428,6 @@ fn emit_label(conn: &Connection, storage: &StorageConfig, uri: &str, cid: Option
     if already_active {
         return;
     }
-    let now = Utc::now().to_rfc3339();
     let _ = conn.execute(
         "INSERT INTO labels (src_did, uri, cid, val, neg, created_at)
          VALUES (?1, ?2, ?3, ?4, 0, ?5)",

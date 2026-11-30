@@ -1,5 +1,6 @@
 #![allow(clippy::doc_markdown)]
 
+mod offline;
 mod reports;
 
 use anyhow::{Context, Result, bail};
@@ -107,6 +108,12 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
+
+    /// 打包公开校园帖子及本地附件，或校验已有资料包
+    Pack(offline::PackArgs),
+
+    /// 在临时 SQLite 中重放采集夹具并输出各批次的变化
+    Replay(offline::ReplayArgs),
 
     /// 清理超过指定天数的无本地互动外校旧帖
     Prune {
@@ -325,17 +332,19 @@ async fn main() -> Result<()> {
     let db_override = cli.db;
     let blob_override = cli.blob_dir;
 
-    let report_store = || -> Result<SqliteStore> {
-        let cfg = load_effective_config(
+    let report_storage = || {
+        load_effective_config(
             &config_path,
             db_override.as_deref(),
             blob_override.as_deref(),
-        )?;
-        SqliteStore::open(cfg.storage)
+        )
+        .map(|cfg| cfg.storage)
     };
     match cli.command {
-        Commands::Health(args) => args.run(&report_store()?),
-        Commands::Digest(args) => args.run(&report_store()?),
+        Commands::Health(args) => args.run(&SqliteStore::open(report_storage()?)?),
+        Commands::Digest(args) => args.run(report_storage()?),
+        Commands::Pack(args) => args.run(report_storage),
+        Commands::Replay(args) => args.run(),
         Commands::Init { force } => cmd_init(&config_path, force),
         Commands::Config { action } => {
             cmd_config(
