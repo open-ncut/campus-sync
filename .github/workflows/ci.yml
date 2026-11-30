@@ -27,22 +27,20 @@ jobs:
         with:
           path: campus-sync
 
-      - name: Configure git auth for private org dependencies
+      - name: Configure optional git authentication
         env:
           ORG_READ_TOKEN: ${{ secrets.ORG_READ_TOKEN }}
         run: |
-          if [ -z "$ORG_READ_TOKEN" ]; then
-            echo "::error::Missing secret ORG_READ_TOKEN (Contents: Read-only on open-ncut repos)"
-            exit 1
+          if [ -n "$ORG_READ_TOKEN" ]; then
+            git config --global url."https://x-access-token:${ORG_READ_TOKEN}@github.com/open-ncut/".insteadOf "https://github.com/open-ncut/"
           fi
-          git config --global url."https://x-access-token:${ORG_READ_TOKEN}@github.com/open-ncut/".insteadOf "https://github.com/open-ncut/"
 
       - name: Check out server migration for the SQLite contract test
         uses: actions/checkout@v4
         with:
           repository: open-ncut/open-campus
           path: open-campus
-          token: ${{ secrets.ORG_READ_TOKEN }}
+          token: ${{ secrets.ORG_READ_TOKEN || github.token }}
           sparse-checkout: server/src/db
 
       - uses: dtolnay/rust-toolchain@stable
