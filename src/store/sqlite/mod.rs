@@ -1,11 +1,13 @@
 mod ingest;
 mod maintenance;
 mod media;
+mod ops;
 mod schema;
 #[cfg(test)]
 mod tests;
 mod types;
 
+pub use ops::{DigestPost, DigestReport, HealthReport, SourceHealth};
 pub use types::*;
 
 use self::schema::{SHARED_SCHEMA_SQL, ensure_migrations};

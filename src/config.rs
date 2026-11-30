@@ -501,7 +501,7 @@ impl AppConfig {
             if src.feed_rkey.trim().is_empty() {
                 bail!("source '{key}' has empty feed_rkey");
             }
-            if matches!(src.feed_rkey.as_str(), "all" | "local") {
+            if matches!(src.feed_rkey.as_str(), "all" | "local" | "hot-24h") {
                 bail!("source '{key}' uses reserved feed_rkey '{}'", src.feed_rkey);
             }
             if !seen_rkeys.insert(src.feed_rkey.as_str()) {
@@ -602,8 +602,10 @@ mod tests {
     #[test]
     fn rejects_reserved_or_duplicate_feed_rkeys() {
         let mut cfg = AppConfig::default();
-        cfg.sources.get_mut("bupt-xym").unwrap().feed_rkey = "all".to_owned();
-        assert!(cfg.validate().is_err());
+        for reserved in ["all", "local", "hot-24h"] {
+            cfg.sources.get_mut("bupt-xym").unwrap().feed_rkey = reserved.to_owned();
+            assert!(cfg.validate().is_err());
+        }
 
         let mut cfg2 = AppConfig::default();
         cfg2.sources.get_mut("bupt-xym").unwrap().feed_rkey = "xym".to_owned();

@@ -1,5 +1,7 @@
 #![allow(clippy::doc_markdown)]
 
+mod reports;
+
 use anyhow::{Context, Result, bail};
 use campus_sync::config::{
     AppConfig, BUILTIN_XYM_SCHOOLS, DEFAULT_CONFIG_FILE, DriverKind, SourceConfig,
@@ -88,6 +90,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// 检查启用源的新鲜度与连续失败次数（超出阈值时返回非零状态）
+    Health(reports::HealthArgs),
+
+    /// 汇总指定时段内的校园热门动态
+    Digest(reports::DigestArgs),
 
     /// 将持久化数据导出为 JSONL 归档文件
     Export {
@@ -317,7 +325,17 @@ async fn main() -> Result<()> {
     let db_override = cli.db;
     let blob_override = cli.blob_dir;
 
+    let report_store = || -> Result<SqliteStore> {
+        let cfg = load_effective_config(
+            &config_path,
+            db_override.as_deref(),
+            blob_override.as_deref(),
+        )?;
+        SqliteStore::open(cfg.storage)
+    };
     match cli.command {
+        Commands::Health(args) => args.run(&report_store()?),
+        Commands::Digest(args) => args.run(&report_store()?),
         Commands::Init { force } => cmd_init(&config_path, force),
         Commands::Config { action } => {
             cmd_config(

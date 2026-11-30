@@ -487,3 +487,94 @@ fn challenge_comment_records_verification_proof() {
         .unwrap();
     assert_eq!(verified, 1);
 }
+
+#[test]
+fn health_report_uses_enabled_sources_and_the_current_failure_streak() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open_in_memory(test_storage(&dir)).unwrap();
+    let cfg = AppConfig::default();
+    store.register_sources(&cfg, &HashMap::new()).unwrap();
+    let now = Utc::now();
+    let stale = (now - Duration::minutes(20)).to_rfc3339();
+    let now = now.to_rfc3339();
+    store.with_conn(|conn| {
+        conn.execute("INSERT INTO sync_state(source, last_synced_at) VALUES ('ncut-xym', ?1), ('ncut-dlxy', ?2)", params![now, stale])?;
+        for status in ["error", "ok", "error", "error"] {
+            conn.execute("INSERT INTO sync_runs(source_key, started_at, finished_at, status)
+                VALUES ('ncut-xym', ?1, ?1, ?2)", params![now, status])?;
+        }
+        Ok(())
+    }).unwrap();
+
+    let report = store.health_report(15, 3).unwrap();
+    assert!(!report.healthy);
+    assert_eq!(report.sources.len(), 2);
+    let stale = &report.sources[0];
+    assert_eq!(stale.source_key, "ncut-dlxy");
+    assert!(stale.age_seconds.unwrap() >= 1200);
+    assert_eq!(stale.reasons.len(), 1);
+    let fresh = &report.sources[1];
+    assert_eq!(fresh.consecutive_failures, 2);
+    assert!(fresh.reasons.is_empty());
+    let stricter = store.health_report(30, 2).unwrap();
+    assert!(!stricter.healthy);
+    assert!(stricter.sources[0].reasons.is_empty());
+    assert_eq!(stricter.sources[1].reasons, ["2 consecutive failures"]);
+    assert!(store.health_report(30, 3).unwrap().healthy);
+    store
+        .with_conn(|conn| {
+            conn.execute("DELETE FROM sync_state WHERE source = 'ncut-xym'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        store.health_report(30, 3).unwrap().sources[1]
+            .age_seconds
+            .is_none()
+    );
+}
+
+#[test]
+fn digest_counts_the_window_and_ranks_root_posts_within_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open_in_memory(test_storage(&dir)).unwrap();
+    let prose =
+        "// TODO: https://ncut.edu.cn/notice?a=1&b=2\n图片 ![photo](https://untrusted.test/asset)";
+    store.with_conn(|conn| {
+        conn.execute("INSERT INTO users(did, handle, created_at) VALUES ('did:a', 'a', 'today')", [])?;
+        for (key, source, hours, parent, likes) in [
+            ("first", "one", 2, None, 0), ("second", "one", 1, None, 4),
+            ("comment", "one", 1, Some("first"), 10), ("other", "two", 1, None, 30),
+            ("old", "one", 25, None, 40), ("old-comment", "one", 25, Some("old"), 0),
+            ("future", "two", -2, None, 99),
+        ] {
+            conn.execute("INSERT INTO posts(uri, rkey, cid, text, source_key, created_at, reply_parent_uri,
+                external_like_count, author_did, images_json)
+                VALUES (?1, ?1, 'cid', ?1, ?2, ?3, ?4, ?5, 'did:a', '[{\"url\":\"https://untrusted.test/photo.jpg\"}]')",
+                params![key, source, (Utc::now() - Duration::hours(hours)).to_rfc3339(), parent, likes])?;
+        }
+        conn.execute("UPDATE posts SET text = ?1 WHERE uri = 'first'", [prose])?;
+        conn.execute("INSERT INTO reposts VALUES ('repost', 'r', 'did:a', 'first', 'today')", [])?;
+        conn.execute("INSERT INTO likes VALUES ('like', 'l', 'did:a', 'first', 'today')", [])?;
+        Ok(())
+    }).unwrap();
+    let all = store.collect_digest_posts(24, 1, None).unwrap();
+    assert_eq!((all.total_posts, all.total_comments), (3, 1));
+    assert_eq!(all.posts.len(), 1);
+    assert_eq!(all.posts[0].uri, "other");
+    let one = store.collect_digest_posts(24, 10, Some("one")).unwrap();
+    assert_eq!((one.total_posts, one.total_comments), (2, 1));
+    assert_eq!(
+        one.posts
+            .iter()
+            .map(|p| (&*p.uri, p.score))
+            .collect::<Vec<_>>(),
+        [("first", 5), ("second", 4)]
+    );
+    assert_eq!(one.posts[0].text, prose);
+    assert!(
+        !serde_json::to_string(&one)
+            .unwrap()
+            .contains("https://untrusted.test/photo.jpg")
+    );
+}
