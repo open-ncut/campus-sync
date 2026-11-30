@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Campus Sync
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: campus-sync
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: campus-sync
+
+      - name: Configure git auth for private org dependencies
+        env:
+          ORG_READ_TOKEN: ${{ secrets.ORG_READ_TOKEN }}
+        run: |
+          if [ -z "$ORG_READ_TOKEN" ]; then
+            echo "::error::Missing secret ORG_READ_TOKEN (Contents: Read-only on open-ncut repos)"
+            exit 1
+          fi
+          git config --global url."https://x-access-token:${ORG_READ_TOKEN}@github.com/open-ncut/".insteadOf "https://github.com/open-ncut/"
+
+      - name: Check out server migration for the SQLite contract test
+        uses: actions/checkout@v4
+        with:
+          repository: open-ncut/open-campus
+          path: open-campus
+          token: ${{ secrets.ORG_READ_TOKEN }}
+          sparse-checkout: server/src/db
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: campus-sync -> target
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit and integration tests
+        run: cargo test --all-targets
