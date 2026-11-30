@@ -10,6 +10,12 @@ xym_local := "../xym-reader"
 default:
     @just --list --unsorted
 
+# 用 Podman 打包采集器
+[group('开发')]
+[positional-arguments]
+podman-build tag="local":
+    podman build --layers --tag "localhost/campus-sync:$1" .
+
 # 初始化默认 sources.toml（默认仅启用北方工业大学）
 [group('常用')]
 init *args:
@@ -34,6 +40,12 @@ disable +keys:
 [group('常用')]
 sync *args:
     {{bin}} sync {{args}}
+
+# 离线修复所有已同步主帖和评论的标签及回复前缀
+[group('常用')]
+[positional-arguments]
+repair-post-text *args:
+    {{bin}} repair-post-text "$@"
 
 # 启动后台持续守护同步
 [group('常用')]

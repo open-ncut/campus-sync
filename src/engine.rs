@@ -443,6 +443,9 @@ impl SyncEngine {
         targets: Vec<(String, SourceConfig)>,
         opts: &SyncRunOptions,
     ) -> Result<Vec<SourceSyncReport>> {
+        if !opts.dry_run {
+            self.store.repair_imported_post_text()?;
+        }
         self.sync_source_registry(opts.download_media, opts.dry_run)
             .await?;
 
@@ -470,6 +473,9 @@ impl SyncEngine {
     /// Run rclone-like continuous daemon loop with per-source intervals and graceful Ctrl+C shutdown.
     #[allow(clippy::too_many_lines)]
     pub async fn run_daemon(&self, opts: SyncRunOptions) -> Result<()> {
+        if !opts.dry_run {
+            self.store.repair_imported_post_text()?;
+        }
         self.sync_source_registry(opts.download_media, false)
             .await?;
 

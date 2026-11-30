@@ -66,6 +66,9 @@ enum Commands {
     /// 执行一次同步（拉取帖子、评论并本地化下载图片 Blob）
     Sync(SyncArgs),
 
+    /// 修复库中所有校园源主帖及评论的标签和回复前缀
+    RepairPostText,
+
     /// 后台常驻守护模式：按各源独立周期持续同步并本地持久化
     Daemon {
         /// 仅增量拉取新帖（按 sync_state.last_post_id 截止）
@@ -363,6 +366,12 @@ async fn main() -> Result<()> {
                 blob_override.as_deref(),
             )?;
             cmd_sync(cfg, args).await
+        }
+        Commands::RepairPostText => {
+            let store = SqliteStore::open(report_storage()?)?;
+            let updated = store.repair_imported_post_text()?;
+            println!("已修复 {updated} 条校园源主帖或评论");
+            Ok(())
         }
         Commands::Daemon {
             incremental,

@@ -2,6 +2,7 @@ mod ingest;
 mod maintenance;
 mod media;
 mod ops;
+mod post_text;
 pub mod replay;
 mod schema;
 #[cfg(test)]

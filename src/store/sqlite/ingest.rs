@@ -3,6 +3,8 @@ mod sources;
 
 use self::identity::{ActorOutcome, resolve_external_actor};
 use super::media::{build_stored_images, resolve_avatar_url};
+use super::post_text::{CommentText, format_post_text};
+use super::schema::backfill_post_text;
 use super::{IngestStats, SqliteStore};
 use crate::config::{DriverKind, SourceConfig, StorageConfig};
 use crate::driver::{UnifiedComment, UnifiedPost};
@@ -53,6 +55,7 @@ impl SqliteStore {
 
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            backfill_post_text(&tx)?;
             let now = clock().to_rfc3339();
             let now = now.as_str();
             let mut stats = IngestStats::default();
@@ -87,7 +90,7 @@ impl SqliteStore {
 
                 let rkey = format!("{platform}{}", post.id);
                 let candidate_post_uri = format!("at://{author_did}/app.bsky.feed.post/{rkey}");
-                let text = format_post_text(post);
+                let (text, facets_json) = format_post_text(post);
                 let candidate_post_cid =
                     cid_from_bytes(format!("{candidate_post_uri}:{text}").as_bytes());
                 let images = build_stored_images(&post.images, media_map);
@@ -95,12 +98,14 @@ impl SqliteStore {
 
                 let (post_uri, post_cid) = match tx.query_row(
                     "INSERT INTO posts (
-                        uri, rkey, cid, author_did, text, images_json,
+                        uri, rkey, cid, author_did, text, images_json, facets_json,
                         source, school_id, source_key, external_id, topic_id, external_like_count, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                      ON CONFLICT(external_id) DO UPDATE SET
                         text = excluded.text,
                         images_json = excluded.images_json,
+                        facets_json = excluded.facets_json,
+                        topic_id = excluded.topic_id,
                         school_id = COALESCE(excluded.school_id, posts.school_id),
                         source_key = COALESCE(excluded.source_key, posts.source_key),
                         external_like_count = excluded.external_like_count
@@ -112,6 +117,7 @@ impl SqliteStore {
                         author_did,
                         text,
                         images_json,
+                        facets_json,
                         platform,
                         school_id,
                         source_key,
@@ -176,15 +182,10 @@ impl SqliteStore {
 
                     let c_rkey = format!("{platform}c{}", comment.id);
                     let c_uri = format!("at://{c_author_did}/app.bsky.feed.post/{c_rkey}");
-                    let c_text = if let Some(reply_to) = &comment.reply_to {
-                        if comment.content.trim().is_empty() {
-                            format!("回复 @{reply_to}")
-                        } else {
-                            format!("回复 @{reply_to}: {}", comment.content)
-                        }
-                    } else {
-                        comment.content.clone()
-                    };
+                    let CommentText {
+                        text: c_text,
+                        facets_json,
+                    } = CommentText::from_source(&comment.content, comment.reply_to.as_deref());
                     let c_cid = cid_from_bytes(format!("{c_uri}:{c_text}").as_bytes());
                     let c_images = build_stored_images(&comment.images, media_map);
                     let c_images_json =
@@ -209,13 +210,14 @@ impl SqliteStore {
 
                     if let Ok(canonical_c) = tx.query_row(
                         "INSERT INTO posts (
-                            uri, rkey, cid, author_did, text, images_json,
+                            uri, rkey, cid, author_did, text, images_json, facets_json,
                             reply_root_uri, reply_root_cid, reply_parent_uri, reply_parent_cid,
                             source, school_id, source_key, external_id, external_like_count, created_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                          ON CONFLICT(external_id) DO UPDATE SET
                             text = excluded.text,
                             images_json = excluded.images_json,
+                            facets_json = excluded.facets_json,
                             school_id = COALESCE(excluded.school_id, posts.school_id),
                             source_key = COALESCE(excluded.source_key, posts.source_key),
                             reply_parent_uri = excluded.reply_parent_uri,
@@ -229,6 +231,7 @@ impl SqliteStore {
                             c_author_did,
                             c_text,
                             c_images_json,
+                            facets_json,
                             post_uri,
                             post_cid,
                             parent_uri,
@@ -257,33 +260,6 @@ impl SqliteStore {
             Ok(stats)
         })
     }
-}
-
-fn format_post_text(post: &UnifiedPost) -> String {
-    let mut parts = Vec::new();
-    if let Some(title) = &post.title {
-        let t = title.trim();
-        if !t.is_empty() && !post.content.trim().starts_with(t) {
-            parts.push(format!("【{t}】"));
-        }
-    }
-    let body = post.content.trim();
-    if !body.is_empty() {
-        parts.push(body.to_owned());
-    }
-    if !post.tags.is_empty() {
-        let tags: String = post
-            .tags
-            .iter()
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| format!("#{}", t.trim()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !tags.is_empty() {
-            parts.push(tags);
-        }
-    }
-    parts.join("\n")
 }
 
 fn is_challenge_comment(text: &str) -> bool {
