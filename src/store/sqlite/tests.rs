@@ -88,7 +88,7 @@ fn ingests_multi_school_posts_with_localized_blobs_and_exports_jsonl() {
     let verify = store.verify_blobs().unwrap();
     assert_eq!(verify.total_checked, 1);
     assert_eq!(verify.valid, 1);
-    assert!(verify.missing_files.is_empty());
+    assert_eq!(verify.missing_files, [] as [String; 0]);
 
     let export_path = dir.path().join("export.jsonl");
     let count =
