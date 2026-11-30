@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, SourceConfig};
-use crate::driver::{FetchOptions, UnifiedPost, driver_for};
+use crate::driver::{FetchBatch, FetchOptions, UnifiedPost, driver_for};
 use crate::media::{LocalizedMedia, MediaBatchStats, MediaLocalizer};
 use crate::rate_limit::DriverRateLimiter;
 use crate::store::{BackfillReport, IngestStats, SqliteStore};
@@ -255,7 +255,6 @@ impl SyncEngine {
         Ok(report)
     }
 
-    #[allow(clippy::too_many_lines)]
     pub async fn sync_source(
         &self,
         source_key: &str,
@@ -322,6 +321,19 @@ impl SyncEngine {
             }
         };
 
+        self.process_batch(source_key, source_cfg, opts, batch, started, &started_at)
+            .await
+    }
+
+    async fn process_batch(
+        &self,
+        source_key: &str,
+        source_cfg: &SourceConfig,
+        opts: &SyncRunOptions,
+        batch: FetchBatch,
+        started: Instant,
+        started_at: &str,
+    ) -> SourceSyncReport {
         let posts_fetched = batch.posts.len();
         let urls = collect_media_urls(
             &batch.posts,
@@ -377,18 +389,18 @@ impl SyncEngine {
                 let msg = format!("ingest failed: {err:#}");
                 let _ = self
                     .store
-                    .record_sync_error(source_key, source_cfg, &started_at, &msg);
+                    .record_sync_error(source_key, source_cfg, started_at, &msg);
                 return error_report(source_key, source_cfg, false, started, msg);
             }
         };
 
         let prev_last = self.store.get_last_post_id(source_key).ok().flatten();
         let newest_id = compute_next_last_post_id(&batch.posts, prev_last.as_deref());
-        if let Err(err) = self.store.record_sync_success(
+        let saved = self.store.record_sync_success(
             source_key,
             source_cfg,
             newest_id.as_deref(),
-            &started_at,
+            started_at,
             posts_fetched,
             &ingest,
             media_stats.downloaded,
@@ -397,9 +409,14 @@ impl SyncEngine {
             media_stats.cooldown_skipped,
             &batch.warnings,
             media_stats.bytes_downloaded,
-        ) {
-            warn!("Failed to record sync_state for {source_key}: {err:#}");
-        }
+        );
+        let error = saved.err().map(|err| {
+            let message = format!("failed to record sync success: {err:#}");
+            let _ = self
+                .store
+                .record_sync_error(source_key, source_cfg, started_at, &message);
+            message
+        });
 
         SourceSyncReport {
             source_key: source_key.to_owned(),
@@ -417,7 +434,7 @@ impl SyncEngine {
             bytes_downloaded: media_stats.bytes_downloaded,
             warnings: batch.warnings,
             elapsed_ms: started.elapsed().as_millis(),
-            error: None,
+            error,
         }
     }
 
@@ -665,3 +682,77 @@ fn compute_next_last_post_id(posts: &[UnifiedPost], prev: Option<&str>) -> Optio
 
 #[allow(dead_code)]
 fn _assert_ingest_stats_used(_: &IngestStats) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DriverKind, StorageConfig};
+
+    #[tokio::test]
+    async fn failed_run_record_is_reported_and_the_batch_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SyncEngine::new(AppConfig {
+            storage: StorageConfig {
+                db_path: dir.path().join("campus.db"),
+                blob_dir: dir.path().join("blobs"),
+                ..StorageConfig::default()
+            },
+            ..AppConfig::default()
+        })
+        .unwrap();
+        let db = rusqlite::Connection::open(&engine.cfg.storage.db_path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_success BEFORE INSERT ON sync_runs WHEN NEW.status = 'ok'
+             BEGIN SELECT RAISE(ABORT, 'cannot save run'); END",
+        )
+        .unwrap();
+        let key = "ncut-xym";
+        let post = UnifiedPost {
+            id: "42".into(),
+            driver: DriverKind::Xym,
+            school_id: 3,
+            author: "同学".into(),
+            author_id: Some(1),
+            author_avatar: None,
+            is_anonymous: false,
+            title: None,
+            topic_id: None,
+            content: "北门开放".into(),
+            tags: vec![],
+            images: vec![],
+            created_at: Utc::now(),
+            is_pinned: false,
+            like_count: 0,
+            comments: vec![],
+        };
+        let batch = FetchBatch {
+            posts: vec![post],
+            warnings: vec![],
+        };
+        let opts = SyncRunOptions::default();
+        let started_at = Utc::now().to_rfc3339();
+        let run = || {
+            engine.process_batch(
+                key,
+                &engine.cfg.sources[key],
+                &opts,
+                batch.clone(),
+                Instant::now(),
+                &started_at,
+            )
+        };
+        let failed = run().await;
+        assert_eq!(failed.posts_upserted, 1);
+        assert!(failed.error.unwrap().contains("cannot save run"));
+        assert_eq!(engine.store.get_last_post_id(key).unwrap(), None);
+        assert_eq!(engine.store.recent_runs(1).unwrap()[0].status, "error");
+
+        db.execute_batch("DROP TRIGGER reject_success").unwrap();
+        assert!(run().await.error.is_none());
+        assert_eq!(
+            engine.store.get_last_post_id(key).unwrap().as_deref(),
+            Some("42")
+        );
+        assert_eq!(engine.store.recent_runs(1).unwrap()[0].status, "ok");
+    }
+}
