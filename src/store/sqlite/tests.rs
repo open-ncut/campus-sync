@@ -383,7 +383,7 @@ fn backfill_rewrites_cached_media_and_drops_unknown_external_refs() {
             .unwrap();
 
     let before = store.audit_media().unwrap();
-    assert!(!before.external_refs.is_empty());
+    assert_ne!(before.external_refs, [] as [String; 0]);
 
     let report = store.apply_media_backfill(&media_map).unwrap();
     assert_eq!(report.images_dropped, 1);
@@ -400,7 +400,7 @@ fn backfill_rewrites_cached_media_and_drops_unknown_external_refs() {
                 let images: Vec<StoredImage> = serde_json::from_str(&images_json)?;
                 assert_eq!(images.len(), 1);
                 assert_eq!(images[0].cid.as_deref(), Some(cid.as_str()));
-                assert!(images[0].url.is_empty());
+                assert_eq!(images[0].url, "");
                 assert!(!images_json.contains("http"));
 
                 let avatar: Option<String> = conn.query_row(
@@ -515,10 +515,10 @@ fn health_report_uses_enabled_sources_and_the_current_failure_streak() {
     assert_eq!(stale.reasons.len(), 1);
     let fresh = &report.sources[1];
     assert_eq!(fresh.consecutive_failures, 2);
-    assert!(fresh.reasons.is_empty());
+    assert_eq!(fresh.reasons, [] as [String; 0]);
     let stricter = store.health_report(30, 2).unwrap();
     assert!(!stricter.healthy);
-    assert!(stricter.sources[0].reasons.is_empty());
+    assert_eq!(stricter.sources[0].reasons, [] as [String; 0]);
     assert_eq!(stricter.sources[1].reasons, ["2 consecutive failures"]);
     assert!(store.health_report(30, 3).unwrap().healthy);
     store
