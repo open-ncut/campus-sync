@@ -128,10 +128,14 @@ impl SyncEngine {
                 let (localized, _stats) =
                     self.localize_media(None, &logo_urls, &cached, false).await;
                 for (key, src) in &self.cfg.sources {
-                    if let Some(url) = src.logo_url.as_deref()
-                        && let Some(item) = localized.get(url.trim())
-                    {
-                        logo_cids.insert(key.clone(), item.cid.clone());
+                    if let Some(url) = src.logo_url.as_deref() {
+                        if let Some(item) = localized.get(url.trim()) {
+                            logo_cids.insert(key.clone(), item.cid.clone());
+                        } else if let Some(fallback) =
+                            crate::store::sqlite::fallback_media_url(url)
+                        {
+                            logo_cids.insert(key.clone(), fallback);
+                        }
                     }
                 }
             }

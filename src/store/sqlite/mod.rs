@@ -10,6 +10,7 @@ mod tests;
 mod timeline;
 mod types;
 
+pub(crate) use media::fallback_media_url;
 pub use ops::{DigestPost, DigestReport, HealthReport, SourceHealth};
 pub use timeline::{EventRules, MatchEvidence, TimelineReport};
 pub use types::*;

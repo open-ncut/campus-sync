@@ -578,3 +578,152 @@ fn digest_counts_the_window_and_ranks_root_posts_within_the_source() {
             .contains("https://untrusted.test/photo.jpg")
     );
 }
+
+#[test]
+fn whitelisted_xym_fallback_persists_only_when_unlocalized_and_upgrades_to_cid() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = test_storage(&dir);
+    let store = SqliteStore::open(storage.clone()).unwrap();
+    let cfg = AppConfig::default();
+    store.register_sources(&cfg, &HashMap::new()).unwrap();
+
+    let xym_img = "https://img.xiaoyuancat.com/image/abc.jpg";
+    let xym_avatar = "https://img.xiaoyuancat.com/image/avatar.jpg";
+    let post = UnifiedPost {
+        id: "77701".to_owned(),
+        driver: DriverKind::Xym,
+        school_id: 3,
+        author: "校园喵同学".to_owned(),
+        author_id: Some(901),
+        author_avatar: Some(xym_avatar.to_owned()),
+        is_anonymous: false,
+        title: None,
+        topic_id: None,
+        content: "图床回退测试".to_owned(),
+        tags: vec![],
+        images: vec![
+            xym_img.to_owned(),
+            "https://file.dolacc.com/blocked.jpg".to_owned(),
+            "http://img.xiaoyuancat.com/image/insecure.jpg".to_owned(),
+            "https://img.xiaoyuancat.com/image/query.jpg?sign=1".to_owned(),
+        ],
+        created_at: Utc::now() - Duration::minutes(10),
+        is_pinned: false,
+        like_count: 0,
+        comments: vec![],
+    };
+
+    let ncut_xym = &cfg.sources["ncut-xym"];
+    store
+        .ingest_posts("ncut-xym", ncut_xym, std::slice::from_ref(&post), &HashMap::new())
+        .unwrap();
+
+    let (images_json, avatar_url): (String, Option<String>) = store
+        .with_conn(|conn| {
+            let images_json: String = conn.query_row(
+                "SELECT images_json FROM posts WHERE external_id = 'xym:post:77701'",
+                [],
+                |r| r.get(0),
+            )?;
+            let avatar_url: Option<String> = conn.query_row(
+                "SELECT u.avatar_url FROM users u
+                 JOIN posts p ON p.author_did = u.did
+                 WHERE p.external_id = 'xym:post:77701'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((images_json, avatar_url))
+        })
+        .unwrap();
+
+    let stored: Vec<StoredImage> = serde_json::from_str(&images_json).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].cid, None);
+    assert_eq!(stored[0].url, xym_img);
+    assert_eq!(avatar_url.as_deref(), Some(xym_avatar));
+
+    // Once localized media becomes available, re-ingesting upgrades both image and avatar to CID.
+    let img_cid = cid_from_bytes(b"localized-xym-img");
+    let av_cid = cid_from_bytes(b"localized-xym-avatar");
+    std::fs::create_dir_all(&storage.blob_dir).unwrap();
+    let img_path = storage.blob_dir.join(&img_cid);
+    let av_path = storage.blob_dir.join(&av_cid);
+    std::fs::write(&img_path, b"localized-xym-img").unwrap();
+    std::fs::write(&av_path, b"localized-xym-avatar").unwrap();
+    let mut media_map = HashMap::new();
+    media_map.insert(
+        xym_img.to_owned(),
+        LocalizedMedia {
+            url: xym_img.to_owned(),
+            cid: img_cid.clone(),
+            mime_type: "image/jpeg".to_owned(),
+            size: 17,
+            file_path: img_path,
+            width: Some(640),
+            height: Some(480),
+            from_cache: false,
+        },
+    );
+    media_map.insert(
+        xym_avatar.to_owned(),
+        LocalizedMedia {
+            url: xym_avatar.to_owned(),
+            cid: av_cid.clone(),
+            mime_type: "image/jpeg".to_owned(),
+            size: 20,
+            file_path: av_path,
+            width: Some(128),
+            height: Some(128),
+            from_cache: false,
+        },
+    );
+    store.persist_localized_media(&media_map).unwrap();
+    store
+        .ingest_posts("ncut-xym", ncut_xym, std::slice::from_ref(&post), &media_map)
+        .unwrap();
+
+    let (upgraded_images, upgraded_avatar): (String, Option<String>) = store
+        .with_conn(|conn| {
+            let images_json: String = conn.query_row(
+                "SELECT images_json FROM posts WHERE external_id = 'xym:post:77701'",
+                [],
+                |r| r.get(0),
+            )?;
+            let avatar_url: Option<String> = conn.query_row(
+                "SELECT u.avatar_url FROM users u
+                 JOIN posts p ON p.author_did = u.did
+                 WHERE p.external_id = 'xym:post:77701'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((images_json, avatar_url))
+        })
+        .unwrap();
+
+    let upgraded: Vec<StoredImage> = serde_json::from_str(&upgraded_images).unwrap();
+    assert_eq!(upgraded.len(), 1);
+    assert_eq!(upgraded[0].cid.as_deref(), Some(img_cid.as_str()));
+    assert_eq!(upgraded[0].url, "");
+    assert_eq!(upgraded_avatar.as_deref(), Some(format!("cid:{av_cid}").as_str()));
+
+    // A later sync where localization fails must NOT downgrade an already-localized avatar CID.
+    let mut newer_post = post.clone();
+    newer_post.id = "77702".to_owned();
+    newer_post.created_at = Utc::now();
+    store
+        .ingest_posts("ncut-xym", ncut_xym, &[newer_post], &HashMap::new())
+        .unwrap();
+    let kept_avatar: Option<String> = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT u.avatar_url FROM users u
+                 JOIN posts p ON p.author_did = u.did
+                 WHERE p.external_id = 'xym:post:77702'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .unwrap();
+    assert_eq!(kept_avatar.as_deref(), Some(format!("cid:{av_cid}").as_str()));
+}

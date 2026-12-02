@@ -312,6 +312,36 @@ pub(super) fn resolve_existing_blob_path(stored_path: &str, blob_dir: &Path, cid
     blob_dir.join(cid)
 }
 
+const ALLOWED_FALLBACK_MEDIA_HOSTS: &[&str] = &["img.xiaoyuancat.com"];
+
+/// Return a strictly whitelisted external image URL when local blob download fails.
+///
+/// Only `https://img.xiaoyuancat.com/<path>` URLs without userinfo, explicit port,
+/// query string, fragment, or path traversal are permitted.
+pub(crate) fn fallback_media_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['?', '#']) || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("https://")?;
+    let (authority, path_rest) = rest.split_once('/')?;
+    if authority.is_empty()
+        || authority.contains(['@', ':'])
+        || !ALLOWED_FALLBACK_MEDIA_HOSTS
+            .iter()
+            .any(|allowed| authority.eq_ignore_ascii_case(allowed))
+    {
+        return None;
+    }
+    if path_rest.is_empty()
+        || path_rest.chars().any(char::is_whitespace)
+        || path_rest.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(format!("https://{}/{}", authority.to_ascii_lowercase(), path_rest))
+}
+
 pub(super) fn build_stored_images(
     urls: &[String],
     media_map: &HashMap<String, LocalizedMedia>,
@@ -319,13 +349,23 @@ pub(super) fn build_stored_images(
     urls.iter()
         .take(MAX_EMBED_IMAGES)
         .filter_map(|url| {
-            let local = media_map.get(url.trim())?;
+            let trimmed = url.trim();
+            if let Some(local) = media_map.get(trimmed) {
+                return Some(StoredImage {
+                    url: String::new(),
+                    alt: String::new(),
+                    cid: Some(local.cid.clone()),
+                    width: local.width,
+                    height: local.height,
+                });
+            }
+            let fallback = fallback_media_url(trimmed)?;
             Some(StoredImage {
-                url: String::new(),
+                url: fallback,
                 alt: String::new(),
-                cid: Some(local.cid.clone()),
-                width: local.width,
-                height: local.height,
+                cid: None,
+                width: None,
+                height: None,
             })
         })
         .collect()
@@ -336,8 +376,10 @@ pub(super) fn resolve_avatar_url(
     media_map: &HashMap<String, LocalizedMedia>,
 ) -> Option<String> {
     let url = raw.map(str::trim).filter(|s| !s.is_empty())?;
-    let local = media_map.get(url)?;
-    Some(format!("cid:{}", local.cid))
+    if let Some(local) = media_map.get(url) {
+        return Some(format!("cid:{}", local.cid));
+    }
+    fallback_media_url(url)
 }
 
 pub(super) fn blob_exists(conn: &Connection, cid: &str) -> bool {

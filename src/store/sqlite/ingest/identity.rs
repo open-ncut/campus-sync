@@ -144,9 +144,13 @@ pub(super) fn resolve_external_actor(
                 "UPDATE users
                  SET display_name = ?1,
                      avatar_url = CASE
-                         WHEN ?2 IS NOT NULL THEN ?2
-                         WHEN avatar_url LIKE '%/proxy/image?%' THEN NULL
-                         WHEN avatar_url LIKE 'http%' AND avatar_url NOT LIKE '%/blobs/%' THEN NULL
+                         WHEN ?2 IS NOT NULL AND (?2 LIKE 'cid:%' OR ?2 LIKE '%/blobs/%') THEN ?2
+                         WHEN ?2 IS NOT NULL AND (
+                             avatar_url IS NULL
+                             OR (avatar_url NOT LIKE 'cid:%' AND avatar_url NOT LIKE '%/blobs/%')
+                         ) THEN ?2
+                         WHEN ?2 IS NULL AND avatar_url LIKE '%/proxy/image?%' THEN NULL
+                         WHEN ?2 IS NULL AND avatar_url LIKE 'http%' AND avatar_url NOT LIKE '%/blobs/%' THEN NULL
                          ELSE avatar_url
                      END
                  WHERE did = ?3 AND lifecycle_state = 'shadow'",
@@ -167,13 +171,15 @@ pub(super) fn resolve_external_actor(
                 ],
             );
         } else if let Some(av) = resolved_avatar {
-            // Backfill a local avatar when the shadow has none, or replace any legacy
-            // external/proxy URL with the localized blob URL.
+            // Backfill a local avatar when the shadow has none, upgrade any external/fallback
+            // URL to a localized blob, or fill a missing avatar with a whitelisted fallback.
             let _ = conn.execute(
                 "UPDATE users
                  SET avatar_url = CASE
                      WHEN avatar_url IS NULL THEN ?1
-                     WHEN avatar_url NOT LIKE '%/blobs/%' THEN ?1
+                     WHEN (?1 LIKE 'cid:%' OR ?1 LIKE '%/blobs/%')
+                          AND avatar_url NOT LIKE 'cid:%'
+                          AND avatar_url NOT LIKE '%/blobs/%' THEN ?1
                      ELSE avatar_url
                  END
                  WHERE did = ?2 AND lifecycle_state = 'shadow'",

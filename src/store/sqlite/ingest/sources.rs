@@ -32,7 +32,12 @@ impl SqliteStore {
                         display_name = excluded.display_name,
                         description = excluded.description,
                         feed_rkey = excluded.feed_rkey,
-                        avatar_cid = COALESCE(excluded.avatar_cid, sync_sources.avatar_cid),
+                        avatar_cid = CASE
+                            WHEN excluded.avatar_cid IS NOT NULL AND excluded.avatar_cid NOT LIKE 'http%' THEN excluded.avatar_cid
+                            WHEN sync_sources.avatar_cid IS NULL THEN excluded.avatar_cid
+                            WHEN sync_sources.avatar_cid LIKE 'http%' THEN COALESCE(excluded.avatar_cid, sync_sources.avatar_cid)
+                            ELSE sync_sources.avatar_cid
+                        END,
                         enabled = excluded.enabled,
                         pinned = excluded.pinned,
                         updated_at = excluded.updated_at",
