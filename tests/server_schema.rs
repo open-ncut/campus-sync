@@ -2,10 +2,12 @@ use campus_sync::config::{AppConfig, DriverKind, StorageConfig};
 use campus_sync::driver::{UnifiedComment, UnifiedPost};
 use campus_sync::engine::{SyncEngine, SyncRunOptions};
 use campus_sync::store::SqliteStore;
+use campus_sync::store::cid::cid_from_bytes;
 use chrono::Utc;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fs;
 use std::path::Path;
 
 fn mirrored_post() -> UnifiedPost {
@@ -45,6 +47,95 @@ fn install_server_fts(conn: &Connection) {
         "open-campus must be checked out alongside campus-sync for the schema contract test",
     ))
     .unwrap();
+}
+
+fn install_server_schema(conn: &Connection) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../open-campus/server/src/db");
+    for migration in [
+        "schema.sql",
+        "v2_bookmarks.sql",
+        "posts_fts.sql",
+        "v3_moderation.sql",
+        "local_social.sql",
+        "graph.sql",
+        "chat.sql",
+        "account_and_drafts.sql",
+        "push.sql",
+        "moderation_inbox.sql",
+        "video.sql",
+    ] {
+        let path = root.join(migration);
+        let sql = fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "cannot read {} ({error}); open-campus must be checked out alongside campus-sync",
+                path.display()
+            )
+        });
+        conn.execute_batch(&sql)
+            .unwrap_or_else(|error| panic!("server migration {migration} failed: {error}"));
+    }
+}
+
+#[test]
+fn cid_contract_matches_open_campus_server() {
+    let vectors = [
+        (
+            b"".as_slice(),
+            "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+        ),
+        (
+            b"hello".as_slice(),
+            "bafkreibm6jg3ux5qumhcn2b3flc3tyu6dmlb4xa7u5bf44yegnrjhc4yeq",
+        ),
+        (
+            b"open-campus".as_slice(),
+            "bafkreicj2kkqqwmvta3hkqlbwqxhjqql2yhwhzlksdg2ygnej77po7ur7q",
+        ),
+        (
+            b"at://did:web:campus.local/app.bsky.feed.post/abc".as_slice(),
+            "bafkreigbzyxtl6zjiu2xzzdyft74ngefalvjpksljof4khy4tkpdcybrva",
+        ),
+    ];
+    for (input, expected) in vectors {
+        assert_eq!(cid_from_bytes(input), expected);
+    }
+}
+
+#[test]
+fn sync_can_open_a_server_created_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = StorageConfig {
+        db_path: dir.path().join("shared.db"),
+        blob_dir: dir.path().join("blobs"),
+        ..StorageConfig::default()
+    };
+    {
+        let server = Connection::open(&storage.db_path).unwrap();
+        install_server_schema(&server);
+    }
+
+    let store = SqliteStore::open(storage.clone()).unwrap();
+    let config = AppConfig::default();
+    let post = mirrored_post();
+    let stats = store
+        .ingest_posts(
+            "ncut-xym",
+            &config.sources["ncut-xym"],
+            &[post],
+            &HashMap::new(),
+        )
+        .unwrap();
+    assert_eq!(stats.posts_upserted, 1);
+
+    let server = Connection::open(&storage.db_path).unwrap();
+    let text: String = server
+        .query_row(
+            "SELECT text FROM posts WHERE external_id = 'xym:post:42'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(text, "北校区食堂");
 }
 
 fn assert_tag_facets(text: &str, facets_json: &str, expected: &[(&str, &str)]) {
