@@ -344,7 +344,7 @@ dependencies = [
 [[package]]
 name = "dlxy-reader"
 version = "0.1.0"
-source = "git+https://github.com/open-ncut/dlxy-reader.git?branch=main#2399e17e4f29f4b6de0371a3b977fa020cd3c6c8"
+source = "git+https://github.com/open-ncut/dlxy-reader.git?branch=main#c5a429d79aa8aac6aa9759eb63141f50bfb41032"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -2021,7 +2021,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 [[package]]
 name = "xym-reader"
 version = "0.1.0"
-source = "git+https://github.com/open-ncut/xym-reader.git?branch=main#2a7309074295b2f837b96972e2eee9ed2b8a149d"
+source = "git+https://github.com/open-ncut/xym-reader.git?branch=main#0b8864f14f67487dcbe209a45ba44c8fa99a91cb"
 dependencies = [
  "chrono",
  "reqwest",

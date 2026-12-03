@@ -81,6 +81,7 @@ impl SourceDriver for XymDriver {
         Ok(FetchBatch {
             posts,
             warnings: page.warnings,
+            synced_post_fresh_keys: std::collections::HashMap::new(),
         })
     }
 

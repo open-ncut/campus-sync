@@ -4,6 +4,7 @@ use crate::driver::{
 };
 use anyhow::{Context, Result};
 use dlxy_reader::{SyncConfig, XiaoquanClient};
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
 pub struct DlxyDriver;
@@ -19,6 +20,7 @@ impl SourceDriver for DlxyDriver {
             pages: NonZeroUsize::new(opts.pages.max(1)).unwrap_or(NonZeroUsize::MIN),
             with_comments: opts.with_comments,
             all_comment_pages: opts.all_comment_pages,
+            known_post_fresh_keys: opts.known_post_fresh_keys.clone(),
             skip_invalid: true,
             delay: opts.delay,
             token: source.token.clone(),
@@ -34,6 +36,23 @@ impl SourceDriver for DlxyDriver {
                     source.school_id
                 )
             })?;
+
+        let mut synced_post_fresh_keys = HashMap::new();
+        if opts.with_comments && opts.all_comment_pages {
+            for p in &page.posts {
+                if p.fresh_key <= 0 {
+                    continue;
+                }
+                let Ok(post_id) = p.id.parse::<u64>() else {
+                    continue;
+                };
+                let marker = format!("post id={post_id}");
+                if page.warnings.iter().any(|w| w.contains(&marker)) {
+                    continue;
+                }
+                synced_post_fresh_keys.insert(post_id, p.fresh_key);
+            }
+        }
 
         let posts = page
             .posts
@@ -78,6 +97,7 @@ impl SourceDriver for DlxyDriver {
         Ok(FetchBatch {
             posts,
             warnings: page.warnings,
+            synced_post_fresh_keys,
         })
     }
 

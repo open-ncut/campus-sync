@@ -5,6 +5,7 @@ use crate::config::{DriverKind, SourceConfig};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,12 +59,16 @@ pub struct FetchOptions {
     pub all_comment_pages: bool,
     pub delay: Duration,
     pub since_id: Option<u64>,
+    /// Previously synced `post_id -> fresh_key` pairs for skipping unchanged comment re-fetches.
+    pub known_post_fresh_keys: HashMap<u64, i64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct FetchBatch {
     pub posts: Vec<UnifiedPost>,
     pub warnings: Vec<String>,
+    /// `post_id -> fresh_key` pairs whose comments were completely fetched in this batch.
+    pub synced_post_fresh_keys: HashMap<u64, i64>,
 }
 
 /// Pluggable read-only campus source driver (rclone-style backend abstraction).

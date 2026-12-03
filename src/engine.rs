@@ -7,8 +7,8 @@ use anyhow::Result;
 use chrono::Utc;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 use tracing::{info, warn};
@@ -67,6 +67,7 @@ pub struct SyncEngine {
     media: MediaLocalizer,
     limiter: DriverRateLimiter,
     in_flight_blocking: Arc<AtomicUsize>,
+    known_post_fresh_keys: Arc<Mutex<HashMap<String, HashMap<u64, i64>>>>,
 }
 
 struct BlockingCounterGuard(Arc<AtomicUsize>);
@@ -95,6 +96,7 @@ impl SyncEngine {
             media,
             limiter,
             in_flight_blocking: Arc::new(AtomicUsize::new(0)),
+            known_post_fresh_keys: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -106,6 +108,22 @@ impl SyncEngine {
     #[must_use]
     pub fn config(&self) -> &AppConfig {
         &self.cfg
+    }
+
+    fn known_fresh_keys_for(&self, source_key: &str) -> HashMap<u64, i64> {
+        self.known_post_fresh_keys
+            .lock()
+            .ok()
+            .and_then(|map| map.get(source_key).cloned())
+            .unwrap_or_default()
+    }
+
+    fn record_synced_fresh_keys(&self, source_key: &str, keys: HashMap<u64, i64>) {
+        if !keys.is_empty()
+            && let Ok(mut guard) = self.known_post_fresh_keys.lock()
+        {
+            guard.entry(source_key.to_owned()).or_default().extend(keys);
+        }
     }
 
     /// Localize logos for enabled sources (when media download is active) and register all
@@ -131,8 +149,7 @@ impl SyncEngine {
                     if let Some(url) = src.logo_url.as_deref() {
                         if let Some(item) = localized.get(url.trim()) {
                             logo_cids.insert(key.clone(), item.cid.clone());
-                        } else if let Some(fallback) =
-                            crate::store::sqlite::fallback_media_url(url)
+                        } else if let Some(fallback) = crate::store::sqlite::fallback_media_url(url)
                         {
                             logo_cids.insert(key.clone(), fallback);
                         }
@@ -287,12 +304,19 @@ impl SyncEngine {
 
         self.limiter.wait_turn(source_cfg.driver).await;
 
+        let known_post_fresh_keys = if with_comments && all_comment_pages {
+            self.known_fresh_keys_for(source_key)
+        } else {
+            HashMap::new()
+        };
+
         let fetch_opts = FetchOptions {
             pages,
             with_comments,
             all_comment_pages,
             delay: Duration::from_millis(self.cfg.sync.rate_limit_ms),
             since_id,
+            known_post_fresh_keys,
         };
         let src_clone = source_cfg.clone();
         let driver = driver_for(source_cfg.driver);
@@ -397,6 +421,8 @@ impl SyncEngine {
                 return error_report(source_key, source_cfg, false, started, msg);
             }
         };
+
+        self.record_synced_fresh_keys(source_key, batch.synced_post_fresh_keys);
 
         let prev_last = self.store.get_last_post_id(source_key).ok().flatten();
         let newest_id = compute_next_last_post_id(&batch.posts, prev_last.as_deref());
@@ -738,6 +764,7 @@ mod tests {
         let batch = FetchBatch {
             posts: vec![post],
             warnings: vec![],
+            synced_post_fresh_keys: HashMap::new(),
         };
         let opts = SyncRunOptions::default();
         let started_at = Utc::now().to_rfc3339();
