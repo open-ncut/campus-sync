@@ -75,6 +75,12 @@ pub struct FetchBatch {
 pub trait SourceDriver: Send + Sync {
     fn kind(&self) -> DriverKind;
     fn fetch_batch(&self, source: &SourceConfig, opts: &FetchOptions) -> Result<FetchBatch>;
+    fn fetch_post_comments(
+        &self,
+        source: &SourceConfig,
+        post_id: u64,
+        delay: Duration,
+    ) -> Result<Vec<UnifiedComment>>;
     fn list_schools(&self) -> Result<Vec<SchoolInfo>>;
 }
 

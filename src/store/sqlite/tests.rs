@@ -1,6 +1,6 @@
 use super::ingest::record_challenge_verification;
 use super::types::StoredImage;
-use super::{IngestStats, SqliteStore};
+use super::{IngestStats, PendingChallengeTarget, SqliteStore};
 use crate::config::{AppConfig, DriverKind, StorageConfig};
 use crate::driver::{UnifiedComment, UnifiedPost};
 use crate::media::{LocalizedMedia, MediaFailure};
@@ -489,6 +489,103 @@ fn challenge_comment_records_verification_proof() {
 }
 
 #[test]
+fn pending_challenge_targets_deduplicate_and_stop_after_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open_in_memory(test_storage(&dir)).unwrap();
+    let now = Utc::now();
+    let future = (now + Duration::minutes(10)).to_rfc3339();
+    let past = (now - Duration::minutes(1)).to_rfc3339();
+    let created = now.to_rfc3339();
+
+    store
+        .with_conn(|conn| {
+            // Two pending challenges targeting the same xym post, one expired, one without target_post_id, one dlxy.
+            conn.execute(
+                "INSERT INTO claim_challenges (
+                    id, requester_ip_hash, platform, external_uid, action,
+                    challenge_code, target_post_id, status, expires_at, created_at
+                 ) VALUES
+                    ('ch-xym-1', 'ip', 'xym', '83480', 'claim_merge', 'OC-7469RH', '384229', 'pending', ?1, ?2),
+                    ('ch-xym-2', 'ip', 'xym', '83481', 'claim_merge', 'OC-9999AA', '384229', 'pending', ?1, ?2),
+                    ('ch-xym-exp', 'ip', 'xym', '83482', 'claim_merge', 'OC-1111BB', '384230', 'pending', ?3, ?2),
+                    ('ch-xym-null', 'ip', 'xym', '83483', 'claim_merge', 'OC-2222CC', NULL, 'pending', ?1, ?2),
+                    ('ch-dlxy-1', 'ip', 'dlxy', '55555', 'claim_upgrade', 'OC-3333DD', '5845607', 'pending', ?1, ?2)",
+                params![future, created, past],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let targets = store.list_pending_challenge_targets().unwrap();
+    assert_eq!(
+        targets,
+        vec![
+            PendingChallengeTarget {
+                platform: "dlxy".to_owned(),
+                target_post_id: "5845607".to_owned(),
+                source_key: None,
+            },
+            PendingChallengeTarget {
+                platform: "xym".to_owned(),
+                target_post_id: "384229".to_owned(),
+                source_key: None,
+            },
+        ]
+    );
+
+    let comment = UnifiedComment {
+        id: "1078870".to_owned(),
+        post_id: "384229".to_owned(),
+        parent_id: None,
+        reply_to: None,
+        author: "喵星人".to_owned(),
+        author_id: Some(83480),
+        author_avatar: None,
+        is_anonymous: false,
+        content: "OC-7469RH".to_owned(),
+        like_count: 0,
+        images: vec![],
+        created_at: now + Duration::seconds(10),
+    };
+    let count = store.record_challenge_comments("xym", &[comment]).unwrap();
+    assert_eq!(count, 1);
+
+    // ch-xym-2 is still unverified on 384229, so 384229 remains in targets.
+    let targets = store.list_pending_challenge_targets().unwrap();
+    assert_eq!(targets.len(), 2);
+
+    // Once ch-xym-2 is also verified, 384229 is no longer polled.
+    let comment2 = UnifiedComment {
+        id: "1078871".to_owned(),
+        post_id: "384229".to_owned(),
+        parent_id: None,
+        reply_to: None,
+        author: "喵星人2".to_owned(),
+        author_id: Some(83481),
+        author_avatar: None,
+        is_anonymous: false,
+        content: "OC-9999AA".to_owned(),
+        like_count: 0,
+        images: vec![],
+        created_at: now + Duration::seconds(15),
+    };
+    assert_eq!(
+        store.record_challenge_comments("xym", &[comment2]).unwrap(),
+        1
+    );
+
+    let targets = store.list_pending_challenge_targets().unwrap();
+    assert_eq!(
+        targets,
+        vec![PendingChallengeTarget {
+            platform: "dlxy".to_owned(),
+            target_post_id: "5845607".to_owned(),
+            source_key: None,
+        }]
+    );
+}
+
+#[test]
 fn health_report_uses_enabled_sources_and_the_current_failure_streak() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open_in_memory(test_storage(&dir)).unwrap();
@@ -615,7 +712,12 @@ fn whitelisted_xym_fallback_persists_only_when_unlocalized_and_upgrades_to_cid()
 
     let ncut_xym = &cfg.sources["ncut-xym"];
     store
-        .ingest_posts("ncut-xym", ncut_xym, std::slice::from_ref(&post), &HashMap::new())
+        .ingest_posts(
+            "ncut-xym",
+            ncut_xym,
+            std::slice::from_ref(&post),
+            &HashMap::new(),
+        )
         .unwrap();
 
     let (images_json, avatar_url): (String, Option<String>) = store
@@ -679,7 +781,12 @@ fn whitelisted_xym_fallback_persists_only_when_unlocalized_and_upgrades_to_cid()
     );
     store.persist_localized_media(&media_map).unwrap();
     store
-        .ingest_posts("ncut-xym", ncut_xym, std::slice::from_ref(&post), &media_map)
+        .ingest_posts(
+            "ncut-xym",
+            ncut_xym,
+            std::slice::from_ref(&post),
+            &media_map,
+        )
         .unwrap();
 
     let (upgraded_images, upgraded_avatar): (String, Option<String>) = store
@@ -704,7 +811,10 @@ fn whitelisted_xym_fallback_persists_only_when_unlocalized_and_upgrades_to_cid()
     assert_eq!(upgraded.len(), 1);
     assert_eq!(upgraded[0].cid.as_deref(), Some(img_cid.as_str()));
     assert_eq!(upgraded[0].url, "");
-    assert_eq!(upgraded_avatar.as_deref(), Some(format!("cid:{av_cid}").as_str()));
+    assert_eq!(
+        upgraded_avatar.as_deref(),
+        Some(format!("cid:{av_cid}").as_str())
+    );
 
     // A later sync where localization fails must NOT downgrade an already-localized avatar CID.
     let mut newer_post = post.clone();
@@ -725,5 +835,8 @@ fn whitelisted_xym_fallback_persists_only_when_unlocalized_and_upgrades_to_cid()
             .map_err(Into::into)
         })
         .unwrap();
-    assert_eq!(kept_avatar.as_deref(), Some(format!("cid:{av_cid}").as_str()));
+    assert_eq!(
+        kept_avatar.as_deref(),
+        Some(format!("cid:{av_cid}").as_str())
+    );
 }

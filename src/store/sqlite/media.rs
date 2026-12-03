@@ -335,11 +335,17 @@ pub(crate) fn fallback_media_url(raw: &str) -> Option<String> {
     }
     if path_rest.is_empty()
         || path_rest.chars().any(char::is_whitespace)
-        || path_rest.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || path_rest
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
         return None;
     }
-    Some(format!("https://{}/{}", authority.to_ascii_lowercase(), path_rest))
+    Some(format!(
+        "https://{}/{}",
+        authority.to_ascii_lowercase(),
+        path_rest
+    ))
 }
 
 pub(super) fn build_stored_images(

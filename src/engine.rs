@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 use tracing::{info, warn};
 
+const CHALLENGE_POLL_INTERVAL_SECS: u64 = 10;
+
 #[derive(Debug, Clone)]
 pub struct SyncRunOptions {
     pub pages_override: Option<usize>,
@@ -497,7 +499,105 @@ impl SyncEngine {
                 reports.push(report);
             }
         }
+        if !opts.dry_run
+            && let Err(err) = self.poll_pending_challenges().await
+        {
+            warn!("Pending claim challenge poll failed: {err:#}");
+        }
         Ok(reports)
+    }
+
+    fn resolve_source_for_challenge(
+        &self,
+        platform: &str,
+        preferred_source_key: Option<&str>,
+    ) -> Option<(String, SourceConfig)> {
+        if let Some(key) = preferred_source_key
+            && let Some(src) = self.cfg.sources.get(key)
+            && src.enabled
+            && src.driver.as_str() == platform
+        {
+            return Some((key.to_owned(), src.clone()));
+        }
+        self.cfg
+            .sources
+            .iter()
+            .find(|(_, src)| src.enabled && src.driver.as_str() == platform)
+            .map(|(k, v)| (k.clone(), v.clone()))
+    }
+
+    /// Directly poll comments for target posts referenced by unexpired, unverified
+    /// `claim_challenges` rows so verification works even when the target post is
+    /// no longer on page 1 of the upstream timeline.
+    pub async fn poll_pending_challenges(&self) -> Result<usize> {
+        let targets = self.store.list_pending_challenge_targets()?;
+        if targets.is_empty() {
+            return Ok(0);
+        }
+
+        let delay = Duration::from_millis(self.cfg.sync.rate_limit_ms);
+        let mut total_verified = 0usize;
+
+        for target in targets {
+            let Ok(post_id) = target.target_post_id.parse::<u64>() else {
+                continue;
+            };
+            let Some((source_key, src_cfg)) =
+                self.resolve_source_for_challenge(&target.platform, target.source_key.as_deref())
+            else {
+                continue;
+            };
+
+            self.limiter.wait_turn(src_cfg.driver).await;
+            let driver = driver_for(src_cfg.driver);
+            let blocking_counter = Arc::clone(&self.in_flight_blocking);
+            let src_clone = src_cfg.clone();
+            let fetch_res = tokio::task::spawn_blocking(move || {
+                let _guard = BlockingCounterGuard::enter(&blocking_counter);
+                driver.fetch_post_comments(&src_clone, post_id, delay)
+            })
+            .await;
+
+            let comments = match fetch_res {
+                Ok(Ok(comments)) => comments,
+                Ok(Err(err)) => {
+                    warn!(
+                        "[{source_key}] pending challenge poll failed for {}:post:{post_id}: {err:#}",
+                        target.platform
+                    );
+                    continue;
+                }
+                Err(join_err) => {
+                    warn!(
+                        "[{source_key}] pending challenge poll panicked for {}:post:{post_id}: {join_err}",
+                        target.platform
+                    );
+                    continue;
+                }
+            };
+
+            match self
+                .store
+                .record_challenge_comments(&target.platform, &comments)
+            {
+                Ok(verified) if verified > 0 => {
+                    info!(
+                        "[{source_key}] verified {verified} pending claim challenge(s) on {}:post:{post_id}",
+                        target.platform
+                    );
+                    total_verified += verified;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        "[{source_key}] failed to record claim verification for {}:post:{post_id}: {err:#}",
+                        target.platform
+                    );
+                }
+            }
+        }
+
+        Ok(total_verified)
     }
 
     /// Run rclone-like continuous daemon loop with per-source intervals and graceful Ctrl+C shutdown.
@@ -529,7 +629,42 @@ impl SyncEngine {
         );
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut handles = Vec::with_capacity(enabled.len());
+        let mut handles = Vec::with_capacity(enabled.len() + 1);
+
+        {
+            let engine = self.clone();
+            let mut rx = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                loop {
+                    if *rx.borrow() {
+                        break;
+                    }
+                    let poll_res = tokio::select! {
+                        res = engine.poll_pending_challenges() => Some(res),
+                        _ = rx.changed() => None,
+                    };
+                    match poll_res {
+                        None => {
+                            info!("[claim-challenges] cancelled in-flight poll on shutdown");
+                            break;
+                        }
+                        Some(Err(err)) => {
+                            warn!("[claim-challenges] poll error: {err:#}");
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(CHALLENGE_POLL_INTERVAL_SECS)) => {}
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                info!("[claim-challenges] shutting down poller");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
 
         for (key, src) in enabled {
             let engine = self.clone();

@@ -4,9 +4,27 @@ use crate::driver::{
 };
 use anyhow::{Context, Result};
 use std::num::NonZeroUsize;
+use std::time::Duration;
 use xym_reader::{SyncConfig, XymClient};
 
 pub struct XymDriver;
+
+fn map_comment(c: xym_reader::Comment) -> UnifiedComment {
+    UnifiedComment {
+        id: c.id,
+        post_id: c.post_id,
+        parent_id: c.parent_id,
+        reply_to: c.reply_to,
+        author: c.author,
+        author_id: c.author_id,
+        author_avatar: c.author_avatar,
+        is_anonymous: c.author_id.is_none(),
+        content: c.content,
+        like_count: c.like_count,
+        images: c.images,
+        created_at: c.created_at,
+    }
+}
 
 impl SourceDriver for XymDriver {
     fn kind(&self) -> DriverKind {
@@ -57,24 +75,7 @@ impl SourceDriver for XymDriver {
                 created_at: p.created_at,
                 is_pinned: p.is_pinned,
                 like_count: p.like_count,
-                comments: p
-                    .comments
-                    .into_iter()
-                    .map(|c| UnifiedComment {
-                        id: c.id,
-                        post_id: c.post_id,
-                        parent_id: c.parent_id,
-                        reply_to: c.reply_to,
-                        author: c.author,
-                        author_id: c.author_id,
-                        author_avatar: c.author_avatar,
-                        is_anonymous: c.author_id.is_none(),
-                        content: c.content,
-                        like_count: c.like_count,
-                        images: c.images,
-                        created_at: c.created_at,
-                    })
-                    .collect(),
+                comments: p.comments.into_iter().map(map_comment).collect(),
             })
             .collect();
 
@@ -83,6 +84,27 @@ impl SourceDriver for XymDriver {
             warnings: page.warnings,
             synced_post_fresh_keys: std::collections::HashMap::new(),
         })
+    }
+
+    fn fetch_post_comments(
+        &self,
+        source: &SourceConfig,
+        post_id: u64,
+        delay: Duration,
+    ) -> Result<Vec<UnifiedComment>> {
+        let sync_cfg = SyncConfig {
+            school_id: source.school_id,
+            with_comments: true,
+            all_comment_pages: true,
+            skip_invalid: true,
+            delay,
+            ..SyncConfig::default()
+        };
+        let client = XymClient::new(sync_cfg).context("failed to build xym client")?;
+        let comments = client
+            .fetch_post_comments(post_id)
+            .with_context(|| format!("xym fetch_post_comments failed for post_id={post_id}"))?;
+        Ok(comments.into_iter().map(map_comment).collect())
     }
 
     fn list_schools(&self) -> Result<Vec<SchoolInfo>> {

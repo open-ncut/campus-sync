@@ -262,6 +262,71 @@ impl SqliteStore {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingChallengeTarget {
+    pub platform: String,
+    pub target_post_id: String,
+    pub source_key: Option<String>,
+}
+
+impl SqliteStore {
+    /// Return distinct `(platform, target_post_id)` pairs that currently have an
+    /// unexpired, unverified `pending` claim challenge.
+    pub fn list_pending_challenge_targets(&self) -> Result<Vec<PendingChallengeTarget>> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT c.platform, TRIM(c.target_post_id), p.source_key
+                 FROM claim_challenges c
+                 LEFT JOIN posts p
+                   ON p.external_id = c.platform || ':post:' || TRIM(c.target_post_id)
+                  AND p.reply_parent_uri IS NULL
+                 WHERE c.status = 'pending'
+                   AND c.expires_at > ?1
+                   AND c.target_post_id IS NOT NULL
+                   AND TRIM(c.target_post_id) != ''
+                   AND NOT EXISTS (
+                       SELECT 1 FROM claim_verifications v
+                       WHERE v.challenge_id = c.id AND v.verified = 1
+                   )
+                 ORDER BY c.platform, TRIM(c.target_post_id)",
+            )?;
+            let rows = stmt
+                .query_map(params![now], |r| {
+                    Ok(PendingChallengeTarget {
+                        platform: r.get(0)?,
+                        target_post_id: r.get(1)?,
+                        source_key: r.get(2)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Inspect directly fetched comments for a target post and record proof for
+    /// any matching pending claim challenges without ingesting the comments into
+    /// the public timeline.
+    pub fn record_challenge_comments(
+        &self,
+        platform: &str,
+        comments: &[UnifiedComment],
+    ) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let mut verified = 0usize;
+            for comment in comments {
+                if is_challenge_comment(&comment.content) {
+                    verified += record_challenge_verification(&tx, platform, comment, &now)?;
+                }
+            }
+            tx.commit()?;
+            Ok(verified)
+        })
+    }
+}
+
 fn is_challenge_comment(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.len() < 8 {
@@ -297,12 +362,12 @@ pub(super) fn record_challenge_verification(
     platform: &str,
     comment: &UnifiedComment,
     now: &str,
-) -> Result<()> {
+) -> Result<usize> {
     if comment.is_anonymous {
-        return Ok(());
+        return Ok(0);
     }
     let Some(uid) = comment.author_id else {
-        return Ok(());
+        return Ok(0);
     };
     let uid = uid.to_string();
     let mut stmt = conn.prepare(
@@ -319,6 +384,7 @@ pub(super) fn record_challenge_verification(
         .collect();
     drop(stmt);
 
+    let mut verified = 0usize;
     for (challenge_id, challenge_code, challenge_created_at) in rows {
         if !comment.content.contains(&challenge_code) {
             continue;
@@ -336,7 +402,7 @@ pub(super) fn record_challenge_verification(
             "authorId": uid,
             "createdAt": comment.created_at.to_rfc3339(),
         });
-        conn.execute(
+        verified += conn.execute(
             "INSERT INTO claim_verifications (
                 challenge_id, platform, external_uid, post_id, verified, evidence_json, verified_at
              ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
@@ -354,7 +420,7 @@ pub(super) fn record_challenge_verification(
             ],
         )?;
     }
-    Ok(())
+    Ok(verified)
 }
 
 fn is_external_item_suppressed(conn: &Connection, external_id: &str) -> bool {
